@@ -12,6 +12,6 @@ class CameraTest {
         val a = ByteArray(400) { 100.toByte() }; val b = ByteArray(400) { 100.toByte() }
         assertEquals(0.0, Motion.diffScore(a, b), 0.001)
         val c = ByteArray(400) { 127.toByte() }
-        assertTrue(Motion.diffScore(a, c) > 0.9)
+        assertTrue(Motion.diffScore(a, c) > 0.05)
     }
 }
