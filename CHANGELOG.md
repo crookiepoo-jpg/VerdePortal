@@ -1,4 +1,9 @@
 # Changelog
+## v1.5.0 — Radical simplify: token-login primary, PAIR no-op killed
+- ROOT CAUSE: master token fallback literally opened verdeportal://pair?token=<redacted> (placeholder never substituted), and app depended on fragile RSA pairing/approve. Both removed as primary path.
+- App: CONNECT button always visible/enabled; every tap increments counter, shows phase/detail + elapsed, restart-on-retap. Token priority deep-link > saved-encrypted (commit-persisted) > clipboard auto-read; clipboard cleared after login. Health LAN/tailnet + exact login HTTP code/error shown. DIAGNOSTICS card: app version, endpoint, health/login codes, token state, device id, fingerprint. RSA APPROVE pairing demoted to fallback button.
+- Server: POST /api/login JSON token -> session cookie (Samsung allowlist only, rate-limited, lockdown/unknown/wrong codes, intrusion alerts), GET /api/login/last fresh-session proof for master. Token session is Samsung admin identity for intrusion center.
+- Master: injects real token via deep link + clipboard (local only, never printed), force-install + installed-version verify (dumpsys/pm/cmd), --force-install/--clear-app-data options, fresh token-login proof required, camera/intrusion verify unchanged.
 ## v1.4.6 — Robust audit fix-all (compile/test/runtime)
 - Unit-test crash: canonB64/token/sign now java.util.Base64 (android.util.Base64 stubs throw on JVM tests).
 - Server version synced 1.4.6 (was 1.4.0 vs version.txt 1.4.5: master version verify would fail).

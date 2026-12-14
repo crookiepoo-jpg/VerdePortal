@@ -58,6 +58,10 @@ fun canonB64(v: java.math.BigInteger): String {
     var b = v.toByteArray(); while (b.size > 1 && b[0].toInt() == 0) b = b.copyOfRange(1, b.size)
     return java.util.Base64.getEncoder().encodeToString(b)
 }
+fun tokenLooksValid(t: String?): Boolean {
+    val v = t?.trim() ?: return false
+    return v.length in 32..160 && v.none { it.isWhitespace() } && v.all { it.isLetterOrDigit() || it in "-_+/=" }
+}
 fun errText(e: Exception): String = (e.javaClass.simpleName + ": " + (e.message ?: "no detail")).take(180)
 class HandshakeDenied(val code: String, msg: String) : Exception(msg)
 fun hmacHex(key: String, msg: String): String {
@@ -82,7 +86,7 @@ class Store(ctx: Context) {
         val key = aesKey(); val c = Cipher.getInstance("AES/GCM/NoPadding"); c.init(Cipher.ENCRYPT_MODE, key)
         val ct = c.doFinal(token.toByteArray())
         p.edit().putString("tok_iv", java.util.Base64.getEncoder().encodeToString(c.iv))
-            .putString("tok_ct", java.util.Base64.getEncoder().encodeToString(ct)).apply()
+            .putString("tok_ct", java.util.Base64.getEncoder().encodeToString(ct)).commit()  // commit: token must survive process death
     }
     fun token(): String? = try {
         val iv = java.util.Base64.getDecoder().decode(p.getString("tok_iv", null) ?: return null)
@@ -90,6 +94,7 @@ class Store(ctx: Context) {
         val c = Cipher.getInstance("AES/GCM/NoPadding"); c.init(Cipher.DECRYPT_MODE, aesKey(), GCMParameterSpec(128, iv))
         String(c.doFinal(ct))
     } catch (e: Exception) { null }
+    fun hasToken(): Boolean = p.getString("tok_ct", null) != null
     fun clearPairing() { p.edit().remove("tok_iv").remove("tok_ct").remove("fingerprint").putBoolean("paired", false).commit() }
     private fun aesKey(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -142,7 +147,8 @@ data class Ui(
     val fingerprint: String = "", val mismatch: Boolean = false,
     val status: JSONObject? = null, val wifi: JSONObject? = null, val events: List<String> = emptyList(),
     val bitmap: Bitmap? = null, val paired: Boolean = false,
-    val secEvents: List<JSONObject> = emptyList(), val secUnacked: Int = 0, val lockdown: Boolean = false, val allowlist: String = ""
+    val secEvents: List<JSONObject> = emptyList(), val secUnacked: Int = 0, val lockdown: Boolean = false, val allowlist: String = "",
+    val healthCode: Int = 0, val loginCode: Int = 0, val tokenState: String = "checking", val endpointTried: String = ""
 )
 
 class MainActivity : ComponentActivity() {
@@ -180,7 +186,35 @@ fun Portal(pairToken: MutableState<String?>) {
     var tick by remember { mutableIntStateOf(0) }
     var confirmLock by remember { mutableStateOf(false) }
     var pairing by remember { mutableStateOf(false) }
+    var tapCount by remember { mutableIntStateOf(0) }
+    var elapsedSec by remember { mutableIntStateOf(0) }
+    var connectJob by remember { mutableStateOf<Job?>(null) }
+    val appVersion = remember { try { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "?" } catch (e: Exception) { "?" } }
     val scope = rememberCoroutineScope()
+
+    fun looksLikeToken(t: String?): Boolean = tokenLooksValid(t)
+    fun clipboardToken(): String? = try {
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val t = cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString()?.trim()
+        if (looksLikeToken(t)) t else null
+    } catch (e: Exception) { null }
+    fun clearClipboard() = try {
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("verde", ""))
+    } catch (e: Exception) {}
+
+    // v1.5 PRIMARY: token -> session. No RSA, no approve screen, no pending request.
+    suspend fun tokenLogin(base: String, token: String): Pair<String, JSONObject> {
+        val r = http("POST", "$base/api/login", timeout = 6000,
+            json = JSONObject().put("token", token).put("device_id", store.deviceId).toString())
+        ui = ui.copy(loginCode = r.code, endpointTried = base)
+        if (r.code != 200) {
+            val j = runCatching { JSONObject(r.body) }.getOrNull()
+            throw Exception("login HTTP ${r.code} " + (j?.optString("code") ?: "") + " " + (j?.optString("error") ?: r.body.take(120)))
+        }
+        val ck = r.cookie ?: throw Exception("login HTTP 200 but no session cookie issued")
+        return ck to JSONObject(r.body)
+    }
 
     suspend fun handshake(base: String, token: String?): Pair<String, JSONObject> {
         val ch = http("GET", "$base/handshake/challenge?device_id=${store.deviceId}", timeout = 4000)
@@ -212,7 +246,7 @@ fun Portal(pairToken: MutableState<String?>) {
         if (tokenOverride != null) store.saveToken(tokenOverride)
         store.fingerprint = fp; store.paired = true; cookie = ck
         ui = ui.copy(phase = "LIVE", base = base, fingerprint = fp, paired = true,
-            detail = "Mutual handshake verified · ${Endpoints.label(base)} · server v${hs.optString("version", "?")}")
+            detail = "LIVE token session · ${Endpoints.label(base)} · server v${hs.optString("version", "?")} · app v$appVersion")
         return true
     }
 
@@ -286,43 +320,79 @@ fun Portal(pairToken: MutableState<String?>) {
         try { pairWithApproveInner() } finally { pairing = false }
     }
 
-    suspend fun connectInner(tokenOverride: String? = null) {
-        ui = ui.copy(phase = "CONNECTING", detail = "Auto-login: HOME LAN first, tailnet fallback… device ${store.deviceId.take(8)}", mismatch = false)
-        val token = tokenOverride ?: store.token()
-        var lastErr = "verde unreachable"; var denied: String? = null
+    suspend fun connectInner(tokenOverride: String? = null, source: String = "auto") {
+        // Token priority: deep link (master script) > saved encrypted > clipboard (master set it).
+        var tokenState = "none"
+        var token: String? = null
+        if (looksLikeToken(tokenOverride)) { token = tokenOverride!!.trim(); tokenState = "deep-link" }
+        else if (store.token() != null) { token = store.token(); tokenState = "saved-encrypted" }
+        else clipboardToken()?.let { token = it; tokenState = "clipboard" }
+        ui = ui.copy(phase = "CONNECTING", tokenState = tokenState, healthCode = 0, loginCode = 0, mismatch = false,
+            detail = "Tap #$tapCount ($source): token=$tokenState · checking HOME LAN then TAILNET · device ${store.deviceId.take(8)}")
+        if (token == null) {
+            ui = ui.copy(phase = "NEED TOKEN", paired = false,
+                detail = "No token saved, none in clipboard. Run verde-complete.sh on this Samsung (it injects the token by deep link + clipboard), or paste token below and tap CONNECT. Health check still runs on next tap.")
+            // still prove reachability so the tap is never a silent no-op
+            for (base in Endpoints.ALL) {
+                try {
+                    val h = http("GET", "$base/health", timeout = 3000)
+                    ui = ui.copy(endpointTried = base, healthCode = h.code,
+                        detail = "NEED TOKEN · ${Endpoints.label(base)} health HTTP ${h.code} ${h.body.take(80)} · run verde-complete.sh to inject token")
+                    if (h.code == 200) break
+                } catch (e: Exception) {
+                    ui = ui.copy(endpointTried = base, healthCode = -1,
+                        detail = "NEED TOKEN · ${Endpoints.label(base)} unreachable: ${errText(e)}")
+                }
+            }
+            return
+        }
+        var lastErr = "verde unreachable"
         for (base in Endpoints.ALL) {
             try {
+                ui = ui.copy(phase = "CONNECTING", base = base, endpointTried = base,
+                    detail = "Tap #$tapCount: health ${Endpoints.label(base)} $base …")
                 val health = http("GET", "$base/health", timeout = 3500)
+                ui = ui.copy(healthCode = health.code, endpointTried = base,
+                    detail = "Health ${Endpoints.label(base)} HTTP ${health.code} ${health.body.take(80)} — token login…")
                 if (health.code != 200) { lastErr = "${Endpoints.label(base)} health HTTP ${health.code}"; continue }
-                val (ck, hs) = handshake(base, token)
-                if (finishLive(base, ck, hs, tokenOverride)) return
-                denied = "fingerprint_mismatch"; lastErr = ui.detail; break  // re-pair below, never dead-end
-            } catch (e: HandshakeDenied) {
-                denied = e.code; lastErr = "${Endpoints.label(base)}: ${errText(e)}"
-                if (e.code == "challenge_expired") continue
-                break  // unknown/key-mismatch/revoked: re-pairing fixes it, other endpoint would deny too
-            } catch (e: Exception) { lastErr = "${Endpoints.label(base)}: ${errText(e)}" }
+                val (ck, hs) = tokenLogin(base, token!!)
+                store.saveToken(token!!)
+                if (tokenState == "clipboard" || tokenState == "deep-link") clearClipboard()
+                ui = ui.copy(tokenState = "saved-encrypted", loginCode = 200)
+                finishLive(base, ck, hs, null)
+                return
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                lastErr = "${Endpoints.label(base)}: ${errText(e)}"
+                ui = ui.copy(detail = "Tap #$tapCount failed on ${Endpoints.label(base)}: $lastErr — trying next endpoint…")
+                if (lastErr.contains("wrong_token") || lastErr.contains("lockdown") || lastErr.contains("unknown_device")) break
+            }
         }
-        if (tokenOverride != null) { ui = ui.copy(phase = "PAIRING FAILED", detail = "Token pairing failed — $lastErr"); return }
-        // SELF-HEAL: any denial (stale registry, key mismatch, revoked, fingerprint change,
-        // never paired) clears the stale paired flag and auto-requests pairing.
-        // verde-complete.sh auto-approves via ADB; no verde browser screen involved.
-        if (denied == "revoked") store.resetIdentity() else if (denied != null) store.clearPairing()
-        ui = ui.copy(paired = false, phase = "RE-PAIRING",
-            detail = "Auto-login denied (${denied ?: "unreachable"}: $lastErr) — self-healing: requesting pairing, master script auto-approves.")
-        pairWithApprove()
+        ui = ui.copy(phase = "CONNECT FAILED", paired = false,
+            detail = "CONNECT FAILED — $lastErr · health=${ui.healthCode} login=${ui.loginCode} token=$tokenState. Run verde-complete.sh (re-injects current token) or paste current token below.")
     }
 
     var connecting by remember { mutableStateOf(false) }
-    suspend fun connect(tokenOverride: String? = null) {
-        if (connecting) return  // tick + deep-link effects must not race two handshakes/pairings
-        connecting = true
-        try { connectInner(tokenOverride) } finally { connecting = false }
+    suspend fun connect(tokenOverride: String? = null, source: String = "auto") {
+        if (connecting) { ui = ui.copy(detail = "Already connecting (${elapsedSec}s) — tap CONNECT again to restart it.") ; return }
+        connecting = true; elapsedSec = 0
+        try { connectInner(tokenOverride, source) } finally { connecting = false }
+    }
+    fun startConnect(tokenOverride: String? = null, source: String = "button") {
+        tapCount++
+        val running = connectJob?.isActive == true
+        ui = ui.copy(phase = "CONNECTING",
+            detail = "Tap #$tapCount received ($source)${if (running) " — restarting stuck connect" else ""}…")
+        if (running) { connectJob?.cancel(); connecting = false }
+        connectJob = scope.launch { connect(tokenOverride, source) }
     }
 
-    LaunchedEffect(tick) { connect() }
+    LaunchedEffect(tick) { if (tick > 0) startConnect(source = "reconnect") else connect(source = "launch") }
+    LaunchedEffect(connecting) {
+        if (connecting) { while (connecting) { delay(1000); elapsedSec++ } }
+    }
     LaunchedEffect(pairToken.value) {
-        pairToken.value?.let { t -> connect(t.ifEmpty { null }); pairToken.value = null }
+        pairToken.value?.let { t -> startConnect(t.ifEmpty { null }, "deep-link"); pairToken.value = null }
     }
     LaunchedEffect(ui.base, cookie) {
         val base = ui.base; val ck = cookie ?: return@LaunchedEffect
@@ -336,7 +406,7 @@ fun Portal(pairToken: MutableState<String?>) {
                 val al = async(Dispatchers.IO) { http("GET", "$base/security/allowlist", ck) }
                 val bm = async(Dispatchers.IO) { httpBitmap("$base/camera/snapshot?t=${System.currentTimeMillis()}", ck) }
                 val s = st.await(); val w = wf.await(); val e = ev.await(); val b = bm.await(); val sec = se.await(); val allow = al.await()
-                if (s.code == 401) { cookie = null; connect(); break }
+                if (s.code == 401) { cookie = null; ui = ui.copy(phase = "CONNECTING", detail = "Session expired (401) — token re-login…"); connect(source = "session-expired"); break }
                 ui = ui.copy(
                     status = if (s.code == 200) JSONObject(s.body) else ui.status,
                     wifi = if (w.code == 200) JSONObject(w.body) else ui.wifi,
@@ -382,24 +452,39 @@ fun Portal(pairToken: MutableState<String?>) {
                 CardBox("UPTIME", st?.optLong("uptime_s", 0)?.let { "${it / 3600}h ${(it % 3600) / 60}m" } ?: "—", "node", Modifier.weight(1f))
             }
 
-            if (!ui.paired || ui.phase == "PAIRING REQUIRED" || ui.mismatch) {
-                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Panel).border(1.dp, Line, RoundedCornerShape(16.dp)).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("PAIR THIS PHONE — AUTO-APPROVE", fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-                    Text("Tap Pair, then verde-complete.sh on this Samsung auto-approves via ADB and this phone logs in by itself. No verde browser screen, no token typing. Only this Samsung can request or approve.", color = Dim, fontSize = 13.sp)
-                    Button(onClick = { scope.launch { pairWithApprove() } }, enabled = !pairing, modifier = Modifier.fillMaxWidth().height(64.dp)) {
-                        Text(when { ui.phase == "WAITING APPROVAL" -> "WAITING AUTO-APPROVE…"; pairing -> "PAIRING…"; ui.phase == "PAIRING FAILED" -> "↻ RETRY PAIR — AUTO-APPROVE"; else -> "▶ PAIR — AUTO-APPROVE" }, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                    }
-                    Text(ui.phase + " — " + ui.detail, color = if (ui.phase.contains("FAILED") || ui.phase.contains("DENIED")) Red else Amber, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                    Text("Fallback only (QR/token):", color = Dim, fontSize = 12.sp)
-                    OutlinedTextField(paste, { paste = it }, label = { Text("Node token (once)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Button(onClick = { scope.launch { connect(paste.trim()) } }, enabled = paste.isNotBlank()) { Text("Pair + login") }
-                        OutlinedButton(onClick = {
-                            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            paste = cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString() ?: ""
-                        }) { Text("Paste clipboard") }
-                    }
+            // v1.5 CONNECT card: ALWAYS visible, button ALWAYS enabled. Every tap shows status.
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Panel).border(1.dp, if (ui.phase == "LIVE") Mint else Amber, RoundedCornerShape(16.dp)).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("CONNECT — TOKEN LOGIN", fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+                Text("Primary login is the node token (injected by verde-complete.sh via deep link/clipboard, then saved encrypted). RSA approve pairing is fallback only.", color = Dim, fontSize = 13.sp)
+                Button(onClick = { startConnect(source = "CONNECT button") }, modifier = Modifier.fillMaxWidth().height(64.dp)) {
+                    Text(when {
+                        connecting -> "CONNECTING… ${elapsedSec}s · tap to restart"
+                        ui.phase == "LIVE" -> "↻ RECONNECT — TOKEN LOGIN"
+                        ui.phase == "CONNECT FAILED" || ui.phase == "NEED TOKEN" -> "↻ RETRY CONNECT"
+                        else -> "▶ CONNECT"
+                    }, fontSize = 17.sp, fontWeight = FontWeight.Bold)
                 }
+                Text(ui.phase + " — " + ui.detail, color = if (ui.phase.contains("FAILED") || ui.phase == "NEED TOKEN") Red else if (ui.phase == "LIVE") Mint else Amber, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                OutlinedTextField(paste, { paste = it }, label = { Text("Node token (paste if needed)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(onClick = { startConnect(paste.trim(), "pasted token") }, enabled = paste.isNotBlank()) { Text("Connect with token") }
+                    OutlinedButton(onClick = {
+                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        paste = cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString() ?: ""
+                        ui = ui.copy(detail = if (looksLikeToken(paste)) "Clipboard token found (${paste.length} chars) — tap Connect with token." else "Clipboard does not contain a token. Run verde-complete.sh.")
+                    }) { Text("Paste clipboard") }
+                }
+                OutlinedButton(onClick = { scope.launch { pairWithApprove() } }, enabled = !pairing, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (pairing) "APPROVE PAIRING RUNNING…" else "Fallback: RSA pair via APPROVE")
+                }
+            }
+            // DIAGNOSTICS — exact codes, no guessing
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Panel).border(1.dp, Line, RoundedCornerShape(16.dp)).padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("DIAGNOSTICS", fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+                Text("app v$appVersion · phase ${ui.phase} · taps $tapCount · connecting ${elapsedSec}s", color = Dim, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                Text("endpoint ${ui.endpointTried.ifEmpty { ui.base.ifEmpty { "none yet" } }}", color = Dim, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                Text("health HTTP ${ui.healthCode} · login HTTP ${ui.loginCode} · token ${ui.tokenState}", color = Dim, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                Text("device ${store.deviceId} · server fp ${ui.fingerprint.ifEmpty { "unknown" }}", color = Dim, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
             }
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -418,9 +503,9 @@ fun Portal(pairToken: MutableState<String?>) {
                     scope.launch(Dispatchers.IO) {
                         val ck = cookie; val base = ui.base
                         if (ck != null && base.isNotEmpty()) try { http("POST", "$base/handshake/revoke", ck, JSONObject().put("device_id", store.deviceId).toString()) } catch (e: Exception) {}
-                        withContext(Dispatchers.Main) { cookie = null; store.clearPairing(); ui = Ui(phase = "PAIRING REQUIRED", detail = "Pairing revoked on verde and this phone.") }
+                        withContext(Dispatchers.Main) { cookie = null; store.clearPairing(); ui = Ui(phase = "NEED TOKEN", detail = "Login cleared on this phone. Run verde-complete.sh or paste token to reconnect.") }
                     }
-                }, modifier = Modifier.weight(1f)) { Text("Revoke pairing") }
+                }, modifier = Modifier.weight(1f)) { Text("Clear login") }
             }
 
             // INTRUSION CENTER - Samsung only

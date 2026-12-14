@@ -10,7 +10,7 @@ BASE = os.path.join(HOME, "oldphone-node")
 EVENTS = os.path.join(BASE, "events.log")
 SNAP = os.path.join(BASE, "snapshot.jpg")
 PORT = int(os.environ.get("NODE_PORT", "8788"))
-SERVER_VERSION = "1.4.6"  # master script verifies this after restart; old server = fail loud
+SERVER_VERSION = "1.5.0"  # master script verifies this after restart; old server = fail loud
 TOKEN = os.environ.get("NODE_TOKEN", "")
 ALERT_URL = os.environ.get("ALERT_URL", "http://192.168.4.28:8787/tv-event")  # main Samsung receiver
 MOCK = os.environ.get("NODE_MOCK", "") == "1"
@@ -87,6 +87,16 @@ def record_handshake(dev,ip,via):
     except OSError: pass
 def last_handshake():
     try: return json.load(open(LAST_HS_FILE))
+    except Exception: return {}
+LAST_LOGIN_FILE=os.path.join(BASE,"last_login.json")
+def record_login(dev,ip,via):
+    try:
+        os.makedirs(BASE,exist_ok=True)
+        json.dump({"device_id":dev,"ip":ip,"via":via,"ts":int(time.time()),"version":SERVER_VERSION},open(LAST_LOGIN_FILE,"w"))
+    except OSError: pass
+    record_handshake(dev,ip,via)  # master fresh-LIVE check accepts token login too
+def last_login():
+    try: return json.load(open(LAST_LOGIN_FILE))
     except Exception: return {}
 def _pair_finish(action,via):
     """Approve/deny current pending. Caller holds pair_lock. Returns (code,dict)."""
@@ -756,6 +766,39 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200); self.send_header("Content-Type","application/json")
             self.send_header("Set-Cookie","node_session=%s; HttpOnly; SameSite=Lax; Path=/; Max-Age=%d"%(sid,SESSION_TTL))
             self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body.encode()); return
+        if u.path == "/api/login":
+            # v1.5 PRIMARY login: app token -> session cookie. RSA pairing is fallback only.
+            ip=self.client_ip(); now=time.time()
+            length=self.content_length(4096)
+            raw=self.rfile.read(min(length,4096)).decode("utf-8","ignore")
+            try: data=json.loads(raw or "{}")
+            except Exception: data={k:v[0] for k,v in parse_qs(raw).items()}
+            given=str(data.get("token","")); dev=str(data.get("device_id","samsung"))[:64] or "samsung"
+            with lock:
+                fails=[t for t in login_fails.get(ip,[]) if now-t<300]; login_fails[ip]=fails
+            if len(fails)>=10:
+                intrusion("api_login_rate_limited","high",ip,"Too many token login attempts")
+                return self.send_body(429,json.dumps({"ok":False,"error":"too many attempts, wait 5 minutes","code":"rate_limited","version":SERVER_VERSION}))
+            if load_security()["lockdown"]:
+                intrusion("login_during_lockdown","high",ip,"App token login attempted during LOCKDOWN")
+                return self.send_body(403,json.dumps({"ok":False,"error":"LOCKDOWN: token login disabled. Lift lockdown from an existing session or verde CLI.","code":"lockdown","version":SERVER_VERSION}))
+            if TOKEN and hmac.compare_digest(given,TOKEN) and not allowed_ip(ip):
+                intrusion("token_login_unknown_device","critical",ip,"Correct node token presented from non-Samsung device - DENIED. Rotate token now")
+                return self.send_body(403,json.dumps({"ok":False,"error":"only the Samsung may log in","code":"unknown_device","version":SERVER_VERSION}))
+            if TOKEN and hmac.compare_digest(given,TOKEN):
+                sid=secrets.token_urlsafe(32)
+                with lock:
+                    sessions[sid]={"exp":now+SESSION_TTL,"device":"samsung-token"}; login_fails.pop(ip,None)
+                learn_ip(ip,dev); record_login(dev,ip,"token-login"); log_event("api_login_ok",dev[:8]+" "+ip)
+                body=json.dumps({"ok":True,"via":"token-login","device_id":dev,"server_id":server_id(),
+                    "fingerprint":fingerprint(),"version":SERVER_VERSION,"session_ttl":SESSION_TTL})
+                self.send_response(200); self.send_header("Content-Type","application/json")
+                self.send_header("Set-Cookie","node_session=%s; HttpOnly; SameSite=Lax; Path=/; Max-Age=%d"%(sid,SESSION_TTL))
+                self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body.encode()); return
+            with lock: login_fails.setdefault(ip,[]).append(now)
+            log_event("api_login_fail",ip)
+            intrusion("login_fail","high" if not allowed_ip(ip) else "medium",ip,"Failed app token login")
+            return self.send_body(401,json.dumps({"ok":False,"error":"wrong token","code":"wrong_token","version":SERVER_VERSION}))
         if u.path != "/login":
             return self.send_body(404, json.dumps({"error": "not found"}))
         ip = self.client_ip(); now = time.time()
@@ -826,6 +869,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_body(401,json.dumps({"error":"node token required"}))
             return self.send_body(200,json.dumps({"last":last_handshake(),"version":SERVER_VERSION,
                 "devices":[{"device_id":k,"name":v.get("name"),"revoked":bool(v.get("revoked")),"last_seen":v.get("last_seen"),"last_ip":v.get("last_ip"),"key_fp":pair_fp(canon_key(v.get("pubkey_mod","")))} for k,v in load_paired().items()]}))
+        if path == "/api/login/last":
+            if not allowed_ip(self.client_ip()) or self.client_ip() in VERDE_IPS:
+                intrusion("login_last_unknown","critical",self.client_ip(),"Last-login check from non-Samsung device")
+                return self.send_body(403,json.dumps({"error":"only the Samsung"}))
+            if not (TOKEN and hmac.compare_digest(self.headers.get("X-Node-Token",""),TOKEN)):
+                return self.send_body(401,json.dumps({"error":"node token required"}))
+            return self.send_body(200,json.dumps({"last":last_login(),"version":SERVER_VERSION}))
         if path == "/approve":
             if not allowed_ip(self.client_ip()):
                 intrusion("approve_page_unknown","critical",self.client_ip(),"Approve screen opened from non-Samsung device - DENIED")

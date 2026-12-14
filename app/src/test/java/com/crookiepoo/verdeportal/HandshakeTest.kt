@@ -1,6 +1,7 @@
 package com.crookiepoo.verdeportal
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
 import org.junit.Test
 class HandshakeTest {
     @Test fun lanFirstTailnetFallback() {
@@ -17,6 +18,13 @@ class HandshakeTest {
         val v = java.math.BigInteger(byteArrayOf(0, -128, 1, 2))
         assertEquals(java.util.Base64.getEncoder().encodeToString(byteArrayOf(-128, 1, 2)), canonB64(v))
         assertEquals(canonB64(java.math.BigInteger("65537")), canonB64(java.math.BigInteger(byteArrayOf(0, 1, 0, 1))))
+    }
+    @Test fun tokenLoginValidator() {
+        assertTrue(tokenLooksValid("a".repeat(64)))
+        assertTrue(tokenLooksValid("AbC123-_+/=".repeat(6)))
+        assertFalse(tokenLooksValid(null)); assertFalse(tokenLooksValid(""))
+        assertFalse(tokenLooksValid("short")); assertFalse(tokenLooksValid("has space ".repeat(6)))
+        assertFalse(tokenLooksValid("<redacted>"))
     }
     @Test fun hmacKnownVector() {
         // RFC 4231-style known answer for HMAC-SHA256("key", quick brown fox)
