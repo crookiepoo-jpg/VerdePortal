@@ -1,8 +1,15 @@
 # Changelog
+## v1.8.2 — Merge: server compute (v1.8.0) + logical partition (v1.8.1)
+- Cumulative merge of both parallel builds on v1.7.2: all compute + partition features preserved, /status carries both compute and partition, version synced 1.8.2 everywhere, push-all generic newest + partition stage.
+
 ## v1.8.0 — Server compute offload
 - Verde node (Termux Python, stdlib only) does frame analytics: 16x12 motion grid, frame differencing, scene change, brightness/contrast, sharpness/blur estimate, connected-component motion bounding boxes, timeline + motion event snapshots (pruned 50).
 - VerdeCam serves tiny 128x96 grayscale on localhost only; Portal draws motion boxes, shows verde CPU/load/temp/compute ms, SERVER COMPUTE / COMPUTE BOOST / RAW STREAM toggle. Adaptive compute fps + camera-mode recommendation under load/heat; motion alerts carry snapshot link. Samsung-only.
 
+## v1.8.1 — Logical server partition (verde split from standard phone)
+- Server partition layout ~/oldphone-node/server/{state,logs,snapshots,events,backups,tmp} 700, 512MB quota, 5MB log rotation, prune disposable only; separate 600 credentials excluded from backup; start-node resource limits.
+- Standard side quiet via ADB: sync off, DND, heads-up off, curated social/media apps disable-user (exact rollback record), VerdeCam home, server apps battery-whitelisted. Termux/VerdeCam/Portal/Tailscale/Settings preserved.
+- Work-profile probed, app-sandbox chosen (secondary user breaks camera/boot); no root/disk repartition/wipe. Portal SERVER PARTITION + STANDARD PHONE cards, /partition endpoint, web GUI card. Push-all runs partition stage. Backup/verify/rollback/dry-run modes.
 ## v1.5.0 — Radical simplify: token-login primary, PAIR no-op killed
 ## v1.7.2 crash-proof MJPEG
 - Strict bounded MJPEG parser: malformed header/length/JPEG/dimensions rejected, reusable frame buffer, sampled RGB_565 decode, OOM contained, snapshot fallback, no crash loop. Push-all picks newest zip.

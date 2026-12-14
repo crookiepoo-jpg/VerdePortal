@@ -8,9 +8,15 @@ from urllib.parse import urlparse, parse_qs, quote
 HOME = os.path.expanduser("~")
 BASE = os.path.join(HOME, "oldphone-node")
 EVENTS = os.path.join(BASE, "events.log")
+# v1.8.2 server compute + logical partition (no root / no disk repartition)
+PARTITION_FILE=os.path.join(BASE,"partition.json")
+PARTITION_SERVER=os.path.join(BASE,"server")
+PARTITION_DIRS=("state","logs","snapshots","events","backups","tmp")
+PARTITION_QUOTA_MB=int(os.environ.get("VERDE_PARTITION_QUOTA_MB","512"))
+PARTITION_LOG_MAX=int(os.environ.get("VERDE_PARTITION_LOG_MAX_BYTES",str(5*1024*1024)))
 SNAP = os.path.join(BASE, "snapshot.jpg")
 PORT = int(os.environ.get("NODE_PORT", "8788"))
-SERVER_VERSION = "1.8.0"  # master script verifies this after restart; old server = fail loud
+SERVER_VERSION = "1.8.2"  # master script verifies this after restart; old server = fail loud
 TOKEN = os.environ.get("NODE_TOKEN", "")
 ALERT_URL = os.environ.get("ALERT_URL", "http://192.168.4.28:8787/tv-event")  # main Samsung receiver
 MOCK = os.environ.get("NODE_MOCK", "") == "1"
@@ -349,6 +355,10 @@ def log_event(kind, detail):
     line = "%s %s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), kind, detail)
     try:
         os.makedirs(BASE, exist_ok=True)
+        try:
+            if os.path.getsize(EVENTS)>PARTITION_LOG_MAX:
+                os.replace(EVENTS,EVENTS+".1")
+        except OSError: pass
         with open(EVENTS, "a") as f: f.write(line + "\n")
     except OSError: pass
     return line
@@ -771,6 +781,49 @@ def power_loop():
         except Exception as e: log_event("power_loop_error",str(e))
         time.sleep(60)
 
+
+def _dir_bytes(path):
+    total=0
+    try:
+        for root,_dirs,files in os.walk(path):
+            for f in files:
+                try: total+=os.path.getsize(os.path.join(root,f))
+                except OSError: pass
+    except OSError: pass
+    return total
+def partition_state():
+    """Logical server partition status. Honest: app-sandbox isolation,
+    NOT a disk partition/root. No secret contents, only file presence/perms."""
+    try: meta=json.load(open(PARTITION_FILE))
+    except Exception: meta={}
+    if not isinstance(meta,dict): meta={}
+    dirs={}
+    for d in PARTITION_DIRS:
+        pp=os.path.join(PARTITION_SERVER,d)
+        dirs[d]={"exists":os.path.isdir(pp),"bytes":_dir_bytes(pp)}
+    used=_dir_bytes(PARTITION_SERVER)
+    creds={}
+    for label,pp in (("node_env",os.path.join(HOME,".node.env")),
+                     ("paired",PAIRED_FILE),("security",SEC_FILE)):
+        try: creds[label]={"exists":True,"mode":oct(os.stat(pp).st_mode & 0o777)}
+        except OSError: creds[label]={"exists":False}
+    std=meta.get("standard_side") if isinstance(meta.get("standard_side"),dict) else {}
+    return {"enabled":bool(meta.get("enabled")),"type":"logical-app-sandbox",
+      "root_required":False,"disk_repartition":False,
+      "server_root":"~/oldphone-node/server","dirs":dirs,
+      "layout_ok":all(v["exists"] for v in dirs.values()),
+      "quota_mb":PARTITION_QUOTA_MB,"used_mb":round(used/1048576,2),
+      "quota_pct":round(100.0*used/max(1,PARTITION_QUOTA_MB*1048576),1),
+      "log_max_bytes":PARTITION_LOG_MAX,
+      "ports":{"node":PORT,"verdecam":"127.0.0.1:8081 only","adb":5555},
+      "credentials":creds,
+      "standard_side":{"sync_off":bool(std.get("sync_off")),"dnd":bool(std.get("dnd")),
+        "disabled_apps":list(std.get("disabled_apps") or [])[:40],
+        "disabled_count":len(std.get("disabled_apps") or [])},
+      "work_profile":meta.get("work_profile") or {},
+      "applied_at":meta.get("applied_at"),"version":SERVER_VERSION,
+      "note":"Server isolated by sandbox/storage/credentials/ports; standard phone quiet. True disk repartition deliberately not done (wipe/brick risk)."}
+
 def ip_webcam_url():
     """True video option: IP Webcam app (com.pas.webcam) serves MJPEG on :8080."""
     if MOCK: return None
@@ -819,6 +872,7 @@ pre{white-space:pre-wrap;word-break:break-word;background:#07100c;border:1px sol
 <div class=card><div class=k>Battery</div><div class=v id=batt>-</div><div id=uptime></div></div>
 <div class=card><div class=k>Intrusion alerts</div><div class=v id=sec>-</div><div>Samsung only</div></div>
 <div class=card><div class=k>TV / Charging</div><div class=v id=tvp>-</div><div id=tvd>verde on TV USB</div></div>
+<div class=card><div class=k>Server partition</div><div class=v id=part>-</div><div id=partd>logical sandbox</div></div>
 <div class=card><div class=k>Wi-Fi signals</div><div class=v id=wific>-</div><div id=motion></div></div>
 </div>
 <p><button onclick=all()>Refresh all</button><button onclick=snap()>Snapshot</button>
@@ -838,7 +892,7 @@ async function all(){ // VPN + network + camera simultaneously
   $('vpn').textContent=location.hostname.startsWith('100.')?'CONNECTED':'via LAN';$('vpn').className='v ok';
   $('batt').textContent=(d.battery.percentage??'-')+'% '+(d.battery.status||'');
   $('uptime').textContent='up '+d.uptime_s+'s';let pw=d.power||{};let tv=(d.lan||{}).tv||{};$('tvp').textContent=pw.charging?('CHARGING '+(pw.source||'')):'NOT CHARGING';$('tvp').className='v '+(pw.charging?'ok':'bad');$('tvd').textContent='TV '+(tv.online?'online':'offline')+' '+tv.ip+' · '+(pw.inference||'');$('wific').textContent=d.wifi_count+' nets / '+d.bssids_seen_total+' BSSIDs';
-  $('motion').textContent='motion events '+d.motion_events;$('out').textContent=JSON.stringify(d,null,1)}
+  $('motion').textContent='motion events '+d.motion_events;let pt=d.partition||{};$('part').textContent=pt.enabled?'LOGICAL ✓':'NOT APPLIED';$('part').className='v '+(pt.enabled?'ok':'bad');$('partd').textContent=(pt.used_mb??'-')+'/'+(pt.quota_mb??'-')+'MB · '+((pt.standard_side||{}).disabled_count??0)+' std apps off';$('out').textContent=JSON.stringify(d,null,1)}
  else{$('lan').textContent='DOWN';$('lan').className='v bad';$('vpn').textContent='CHECK';$('vpn').className='v bad'}
  if(wf.status=='fulfilled')$('wific').textContent=wf.value.count+' networks now';
 }
@@ -1321,6 +1375,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_body(200,json.dumps({"fingerprint":fingerprint(),"devices":[{"device_id":k,"name":v.get("name"),"paired_at":v.get("paired_at"),"revoked":bool(v.get("revoked"))} for k,v in paired.items()]}))
             if path in ("/lan","/power","/tv"):
                 return self.send_body(200, json.dumps(lan_state()))
+            if path == "/partition":
+                return self.send_body(200, json.dumps(partition_state()))
             if path == "/status":
                 with lock:
                     st = {"uptime_s": int(time.time() - state["started"]),
@@ -1330,7 +1386,7 @@ class Handler(BaseHTTPRequestHandler):
                           "bssids_seen_total": len(state["wifi_seen"])}
                 evs=sec_events(100)
                 st.update({"version":SERVER_VERSION,"security":{"unacked":sum(1 for e in evs if not e.get("acked")),"lockdown":load_security()["lockdown"],"tv_adb_open":sec_state["tv_adb"],"verde_adb_tcp":sec_state["verde_adb"],"allowlist_name":load_security()["allowlist"].get("name")},"ip": lan_ip(), "port": PORT, "battery": battery(),
-                           "power": power_state(), "lan": lan_state(), "camera": {"source":"VerdeCam","online":cam_state["online"],"frame_age_s":cam_state["frame_age_s"],"frame_age_ms":cam_state.get("frame_age_ms"),"mode":cam_state.get("mode"),"fps":cam_state.get("fps"),"throttled":cam_state.get("throttled"),"temp_c":cam_state.get("temp_c"),"restarts":cam_state["restarts"],"snapshot_url":"/camera/snapshot","stream_url":"/camera/stream","mode_url":"/camera/mode"},"compute":{k:v for k,v in compute_public().items() if k not in ("grid","timeline")}})
+                           "power": power_state(), "lan": lan_state(), "partition": partition_state(), "compute":{k:v for k,v in compute_public().items() if k not in ("grid","timeline")},"camera": {"source":"VerdeCam","online":cam_state["online"],"frame_age_s":cam_state["frame_age_s"],"frame_age_ms":cam_state.get("frame_age_ms"),"mode":cam_state.get("mode"),"fps":cam_state.get("fps"),"throttled":cam_state.get("throttled"),"temp_c":cam_state.get("temp_c"),"restarts":cam_state["restarts"],"snapshot_url":"/camera/snapshot","stream_url":"/camera/stream","mode_url":"/camera/mode"}})
                 return self.send_body(200, json.dumps(st))
             return self.send_body(404, json.dumps({"error": "not found"}))
         except Exception as e:

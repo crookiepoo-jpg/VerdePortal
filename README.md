@@ -1,3 +1,6 @@
+## v1.8.2 — Server compute + logical partition (merged)
+Cumulative: v1.8.0 compute offload + v1.8.1 logical partition. One command: `bash ~/downloads/push-all.sh`
+
 ## v1.8.0 — Server compute offload
 - Verde node (Termux Python, stdlib only) does frame analytics: 16x12 motion grid, frame differencing, scene change, brightness/contrast, sharpness/blur estimate, connected-component motion bounding boxes, timeline + motion event snapshots (pruned 50).
 - VerdeCam serves tiny 128x96 grayscale on localhost only; Portal draws motion boxes, shows verde CPU/load/temp/compute ms, SERVER COMPUTE / COMPUTE BOOST / RAW STREAM toggle. Adaptive compute fps + camera-mode recommendation under load/heat; motion alerts carry snapshot link. Samsung-only.
@@ -95,3 +98,22 @@ No verde browser approve screen anywhere in the flow.
 - MJPEG stream in Portal (latest-frame only, no snapshot polling backlog), BOOST 640p/Q55/15fps, BALANCED 960p/Q70/10fps, QUALITY 720p/Q85/5fps toggle.
 - VerdeCam frame-drop throttle, TCP_NODELAY, wake lock, urgent-display thread, AE/AF lock option, fps/latency/mode readout.
 - Honest: no hardware overclock; thermal (>40C) and low-battery auto-throttle protects verde.
+
+## v1.8.1 Logical server partition (old phone split, no root)
+Verde is split logically: **server side** (`~/oldphone-node/server/{state,logs,
+snapshots,events,backups,tmp}`, 700, 512MB quota, 5MB log rotation, separate
+600 credential files, node :8788 Samsung-allowlist only, VerdeCam
+127.0.0.1:8081 only) vs **standard phone** (account sync off, DND on,
+heads-up off, curated social/media apps `pm disable-user` — reversible,
+VerdeCam home). Portal shows SERVER PARTITION + STANDARD PHONE cards;
+authed `GET /partition` + `status.partition`.
+Honest limits: true disk repartition/root is NOT done (wipe/brick risk, no
+gain); a work/secondary user is probed but not used (it strands Termux +
+VerdeCam camera/boot without device-owner enrolment). No kernel firewall
+without root — allowlist is enforced in the node + intrusion alerts.
+```bash
+bash ~/downloads/verde-partition.sh            # apply (push-all runs this)
+bash ~/downloads/verde-partition.sh --verify
+bash ~/downloads/verde-partition.sh --backup   # secrets-free tarball to Samsung
+bash ~/downloads/verde-partition.sh --rollback # standard side restored, data kept
+```

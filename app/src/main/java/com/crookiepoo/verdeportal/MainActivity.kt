@@ -223,7 +223,7 @@ suspend fun httpBitmap(url: String, cookie: String): Bitmap? = withContext(Dispa
     finally { try { c.disconnect() } catch (e: Throwable) {} }
 }
 
-// v1.8.0 robust MJPEG: bounded reusable buffer, strict header/JPEG/dimension validation,
+// v1.8.2 server compute + logical partition + robust MJPEG: bounded reusable buffer, strict header/JPEG/dimension validation,
 // sampled RGB_565 decode, UI delivery throttled, every failure -> reconnect/snapshot, never crash.
 suspend fun mjpegStream(base: String, cookie: String, onFrame: (Bitmap, Double, Long) -> Unit) = withContext(Dispatchers.IO) {
     val c = URL("$base/camera/stream").openConnection() as HttpURLConnection
@@ -664,6 +664,13 @@ fun Portal(pairToken: MutableState<String?>) {
                     (pw?.optString("inference") ?: "verde on TV USB"), Modifier.weight(1f))
                 CardBox("TV / LAN", if (lanTv?.optBoolean("online") == true) "TV ONLINE" else if (lanTv == null) "—" else "TV OFFLINE",
                     "BeyondTV5 " + (lanTv?.optString("ip") ?: "192.168.4.23") + if (lanTv?.optBoolean("adb_open") == true) " · ADB OPEN" else " · TV Agent", Modifier.weight(1f))
+            }
+            val part = st?.optJSONObject("partition"); val partStd = part?.optJSONObject("standard_side")
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                CardBox("SERVER PARTITION", if (part?.optBoolean("enabled") == true) "LOGICAL ✓" else if (part == null) "—" else "NOT APPLIED",
+                    "sandbox · " + (part?.optDouble("used_mb", 0.0)?.toString() ?: "—") + "/" + (part?.optInt("quota_mb", 512)?.toString() ?: "512") + "MB · node 8788 · cam localhost", Modifier.weight(1f))
+                CardBox("STANDARD PHONE", if (partStd?.optBoolean("sync_off") == true) "QUIET" else "—",
+                    (partStd?.optInt("disabled_count", 0)?.toString() ?: "0") + " apps off · sync " + if (partStd?.optBoolean("sync_off") == true) "off" else "on" + " · DND " + if (partStd?.optBoolean("dnd") == true) "on" else "off", Modifier.weight(1f))
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 CardBox("MOTION", st?.optInt("motion_events", 0)?.toString() ?: "—", "events", Modifier.weight(1f))

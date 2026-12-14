@@ -31,7 +31,9 @@ unzip -p "$VZ" scripts/verde-complete.sh > "$D/verde-complete.sh" || die "could 
 unzip -p "$VZ" scripts/ship.sh > "$HOME/ship-verde.sh" || die "could not extract Verde ship.sh"
 unzip -p "$TZ" scripts/ship.sh > "$HOME/ship-tv.sh" || die "could not extract TV ship.sh"
 unzip -p "$TZ" scripts/tv-usb-charge-setup.sh > "$D/tv-usb-charge-setup.sh" || die "could not extract tv-usb-charge-setup.sh"
-chmod +x "$D/verde-complete.sh" "$HOME/ship-verde.sh" "$HOME/ship-tv.sh" "$D/tv-usb-charge-setup.sh"
+unzip -p "$VZ" scripts/verde-partition.sh > "$D/verde-partition.sh" 2>/dev/null || true
+unzip -p "$VZ" scripts/verde-partition-helper.py > "$D/verde-partition-helper.py" 2>/dev/null || true
+chmod +x "$D/verde-complete.sh" "$HOME/ship-verde.sh" "$HOME/ship-tv.sh" "$D/tv-usb-charge-setup.sh" "$D/verde-partition.sh" 2>/dev/null || true
 bash -n "$D/verde-complete.sh" "$HOME/ship-verde.sh" "$HOME/ship-tv.sh" "$D/tv-usb-charge-setup.sh" || die "a helper script failed syntax check — do not run it, tell Bodhi"
 
 step "1/5 Verde Portal v$VVER — 4-part ship (unpack/commit/push/build)"
@@ -39,6 +41,10 @@ bash "$HOME/ship-verde.sh" || die "Verde ship/build failed (errors copied to cli
 
 step "2/5 Verde complete — install, push node to verde, verify LIVE (no token rotation)"
 bash "$D/verde-complete.sh" --no-rotate || die "verde-complete failed — screenshot its last lines for Bodhi"
+
+step "2b/5 Verde logical server partition (standard phone quiet, rollback recorded)"
+if [ -f "$D/verde-partition.sh" ]; then bash "$D/verde-partition.sh" || die "verde-partition failed — screenshot its last lines for Bodhi"
+else echo "no partition script in this zip — skipped"; fi
 
 step "3/5 TV Agent v$TVER — 4-part ship, then ADB install+configure on BeyondTV5, receiver on this phone"
 bash "$HOME/ship-tv.sh" || die "TV Agent ship/ADB install failed (errors copied to clipboard by ship.sh)"
