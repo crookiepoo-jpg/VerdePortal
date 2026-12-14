@@ -142,13 +142,41 @@ suspend fun httpBitmap(url: String, cookie: String): Bitmap? = withContext(Dispa
     val bmp = BitmapFactory.decodeStream(c.inputStream); c.disconnect(); bmp
 }
 
+// v1.7 low-latency MJPEG: one stream, latest frame only, no snapshot polling backlog.
+suspend fun mjpegStream(base:String, cookie:String, onFrame:(Bitmap,Double,Long)->Unit) = withContext(Dispatchers.IO) {
+    val c = URL("$base/camera/stream").openConnection() as HttpURLConnection
+    c.connectTimeout=5000; c.readTimeout=15000; c.setRequestProperty("Cookie",cookie); c.setRequestProperty("Cache-Control","no-cache")
+    if (c.responseCode != 200) { c.disconnect(); throw Exception("stream HTTP ${c.responseCode}") }
+    val inp = java.io.BufferedInputStream(c.inputStream, 262144)
+    val buf = ByteArray(8192); var fps=0.0; var lastRx=0L
+    try {
+        while (isActive) {
+            // scan headers for Content-Length / X-Frame-Ts
+            var len=-1; var frameTs=0L; val head=StringBuilder()
+            while (true) { val b=inp.read(); if(b<0) throw Exception("stream ended"); head.append(b.toChar()); if(head.endsWith("\r\n\r\n")) break; if(head.length>4096) throw Exception("bad frame header") }
+            for (line in head.toString().split("\r\n")) {
+                if (line.startsWith("Content-Length:",true)) len=line.substringAfter(":").trim().toIntOrNull() ?: -1
+                if (line.startsWith("X-Frame-Ts:",true)) frameTs=line.substringAfter(":").trim().toLongOrNull() ?: 0L
+            }
+            if (len<=0 || len>4_000_000) continue
+            val bytes=ByteArray(len); var off=0
+            while(off<len){ val n=inp.read(bytes,off,len-off); if(n<0) throw Exception("stream ended mid-frame"); off+=n }
+            val now=System.currentTimeMillis()
+            if(lastRx>0){ val inst=1000.0/(now-lastRx).coerceAtLeast(1); fps=fps*0.7+inst*0.3 }
+            lastRx=now
+            val bmp=BitmapFactory.decodeByteArray(bytes,0,len) ?: continue
+            val latency=if(frameTs>0) (now-frameTs).coerceIn(0,60000) else -1L
+            withContext(Dispatchers.Main){ onFrame(bmp,fps,latency) }
+        }
+    } finally { try{inp.close()}catch(e:Exception){}; c.disconnect() }
+}
 data class Ui(
     val phase: String = "STARTING", val base: String = "", val detail: String = "Discovering verde…",
     val fingerprint: String = "", val mismatch: Boolean = false,
     val status: JSONObject? = null, val wifi: JSONObject? = null, val events: List<String> = emptyList(),
     val bitmap: Bitmap? = null, val paired: Boolean = false,
     val secEvents: List<JSONObject> = emptyList(), val secUnacked: Int = 0, val lockdown: Boolean = false, val allowlist: String = "",
-    val healthCode: Int = 0, val loginCode: Int = 0, val tokenState: String = "checking", val endpointTried: String = ""
+    val camFps: Double = 0.0, val camLatencyMs: Long = -1, val camMode: String = "balanced", val camRoute: String = "", val healthCode: Int = 0, val loginCode: Int = 0, val tokenState: String = "checking", val endpointTried: String = ""
 )
 
 class MainActivity : ComponentActivity() {
@@ -404,23 +432,31 @@ fun Portal(pairToken: MutableState<String?>) {
                 val ev = async(Dispatchers.IO) { http("GET", "$base/events", ck) }
                 val se = async(Dispatchers.IO) { http("GET", "$base/security/events", ck) }
                 val al = async(Dispatchers.IO) { http("GET", "$base/security/allowlist", ck) }
-                val bm = async(Dispatchers.IO) { httpBitmap("$base/camera/snapshot?t=${System.currentTimeMillis()}", ck) }
-                val s = st.await(); val w = wf.await(); val e = ev.await(); val b = bm.await(); val sec = se.await(); val allow = al.await()
+                val s = st.await(); val w = wf.await(); val e = ev.await(); val sec = se.await(); val allow = al.await()
                 if (s.code == 401) { cookie = null; ui = ui.copy(phase = "CONNECTING", detail = "Session expired (401) — token re-login…"); connect(source = "session-expired"); break }
                 ui = ui.copy(
                     status = if (s.code == 200) JSONObject(s.body) else ui.status,
                     wifi = if (w.code == 200) JSONObject(w.body) else ui.wifi,
                     events = if (e.code == 200) JSONObject(e.body).optJSONArray("events")?.let { a -> List(a.length()) { a.optString(it) } } ?: ui.events else ui.events,
-                    bitmap = b ?: ui.bitmap,
                     secEvents = if (sec.code == 200) JSONObject(sec.body).optJSONArray("events")?.let { a -> List(a.length()) { a.optJSONObject(it) ?: JSONObject() } } ?: ui.secEvents else ui.secEvents,
                     secUnacked = if (sec.code == 200) JSONObject(sec.body).optInt("unacked", 0) else ui.secUnacked,
                     lockdown = if (sec.code == 200) JSONObject(sec.body).optBoolean("lockdown", false) else ui.lockdown,
                     allowlist = if (allow.code == 200) JSONObject(allow.body).optJSONObject("allowlist")?.toString() ?: ui.allowlist else ui.allowlist)
             } catch (e: Exception) { ui = ui.copy(detail = "Poll: ${errText(e)}") }
-            delay(2500)
+            delay(4000)
         }
     }
 
+    LaunchedEffect(ui.base, cookie, ui.camMode) {
+        val base=ui.base; val ck=cookie ?: return@LaunchedEffect; if(base.isEmpty()) return@LaunchedEffect
+        var fails=0
+        while(isActive){
+            try { mjpegStream(base,ck){ bmp,fps,lat -> ui=ui.copy(bitmap=bmp,camFps=fps,camLatencyMs=lat,camRoute=Endpoints.label(base)) }; fails=0 }
+            catch(e:Exception){ fails++; ui=ui.copy(detail="Camera stream reconnect #$fails: ${errText(e)}")
+                if(fails>=3){ val b=httpBitmap("$base/camera/snapshot?t=${System.currentTimeMillis()}",ck); if(b!=null) ui=ui.copy(bitmap=b,camRoute=Endpoints.label(base)+" snapshot fallback") }
+                delay(minOf(500L*fails,4000L)) }
+        }
+    }
     MaterialTheme(colorScheme = darkColorScheme(background = Bg, surface = Panel, primary = Mint, onBackground = Color.White, onSurface = Color.White)) {
         Column(Modifier.fillMaxSize().background(Bg).verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -436,7 +472,17 @@ fun Portal(pairToken: MutableState<String?>) {
                 if (bmp != null) Image(bmp.asImageBitmap(), "Verde camera", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                 else Text(if (ui.phase == "LIVE") "VERDECAM STARTING…" else "CAMERA WAITING FOR LOGIN", color = Dim, letterSpacing = 2.sp)
                 Text(if (ui.bitmap != null && ui.phase == "LIVE") "● VERDECAM LIVE" else "● VERDECAM", color = Mint, fontSize = 11.sp, modifier = Modifier.align(Alignment.TopStart).padding(12.dp))
+                Text("${"%.1f".format(ui.camFps)} fps · ${if(ui.camLatencyMs>=0) ui.camLatencyMs.toString()+"ms" else "—"} · ${ui.camMode.uppercase()} · ${ui.camRoute}", color = Mint, fontSize = 11.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.align(Alignment.BottomStart).padding(12.dp))
             }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("boost" to "⚡ BOOST", "balanced" to "BALANCED", "quality" to "QUALITY").forEach { (m,label) ->
+                    FilterChip(selected = ui.camMode == m, onClick = {
+                        ui = ui.copy(camMode = m, detail = "Camera ${m.uppercase()} — applying…")
+                        scope.launch { val ck=cookie; val base=ui.base; if(ck!=null && base.isNotEmpty()){ val r=http("POST","$base/camera/mode?mode=$m",ck); ui=ui.copy(detail="Camera ${m.uppercase()} HTTP ${r.code} — stream reconnecting") } }
+                    }, label = { Text(label) }, modifier = Modifier.weight(1f))
+                }
+            }
+            Text("BOOST = 640p Q55 15fps lowest latency · QUALITY = 720p Q85 5fps · thermal/battery auto-throttle, no hardware overclock", color = Dim, fontSize = 11.sp)
 
             val st = ui.status; val bat = st?.optJSONObject("battery")
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {

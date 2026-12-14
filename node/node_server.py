@@ -10,7 +10,7 @@ BASE = os.path.join(HOME, "oldphone-node")
 EVENTS = os.path.join(BASE, "events.log")
 SNAP = os.path.join(BASE, "snapshot.jpg")
 PORT = int(os.environ.get("NODE_PORT", "8788"))
-SERVER_VERSION = "1.6.1"  # master script verifies this after restart; old server = fail loud
+SERVER_VERSION = "1.7.0"  # master script verifies this after restart; old server = fail loud
 TOKEN = os.environ.get("NODE_TOKEN", "")
 ALERT_URL = os.environ.get("ALERT_URL", "http://192.168.4.28:8787/tv-event")  # main Samsung receiver
 MOCK = os.environ.get("NODE_MOCK", "") == "1"
@@ -410,7 +410,7 @@ def take_snapshot(camera="0"):
     return data
 
 # --- v1.4 VerdeCam companion app (localhost only; node proxies after Samsung auth) ---
-CAM_PORT=int(os.environ.get("VERDECAM_PORT","8081")); cam_state={"online":False,"frame_age_s":None,"checked":0,"restarts":0,"last_restart":0}
+CAM_PORT=int(os.environ.get("VERDECAM_PORT","8081")); cam_state={"online":False,"frame_age_s":None,"checked":0,"restarts":0,"last_restart":0,"mode":"balanced","fps":0,"frame_age_ms":None,"throttled":False,"temp_c":None}
 def cam_fetch(path,timeout=4):
     with socket.create_connection(("127.0.0.1",CAM_PORT),timeout=timeout) as sk:
         sk.sendall(("GET %s HTTP/1.0\r\nHost: localhost\r\n\r\n"%path).encode())
@@ -426,7 +426,7 @@ def cam_fetch(path,timeout=4):
 def cam_health():
     try:
         code,body=cam_fetch("/health",3); j=json.loads(body) if code==200 else {}
-        cam_state.update(online=code==200 and bool(j.get("ok")),frame_age_s=j.get("frame_age_s"),checked=int(time.time()))
+        cam_state.update(online=code==200 and bool(j.get("ok")),frame_age_s=j.get("frame_age_s"),checked=int(time.time()),mode=j.get("mode","balanced"),fps=j.get("fps",0),frame_age_ms=j.get("frame_age_ms"),throttled=bool(j.get("throttled")),temp_c=j.get("temp_c"))
         return cam_state["online"],j
     except Exception:
         cam_state.update(online=False,frame_age_s=None,checked=int(time.time())); return False,{}
@@ -626,7 +626,7 @@ pre{white-space:pre-wrap;word-break:break-word;background:#07100c;border:1px sol
 <div class=grid>
 <div class=card><div class=k>VPN / Tailnet</div><div class=v id=vpn>checking</div><div>100.86.112.88</div></div>
 <div class=card><div class=k>Network / LAN</div><div class=v id=lan>checking</div><div>192.168.4.26:8788</div></div>
-<div class=card><div class=k>VerdeCam</div><div class=v id=cams>checking</div><div>app MJPEG/snapshot, self-healing</div></div>
+<div class=card><div class=k>VerdeCam</div><div class=v id=cams>checking</div><div>MJPEG live · BOOST/BALANCED/QUALITY · self-healing</div></div>
 <div class=card><div class=k>Battery</div><div class=v id=batt>-</div><div id=uptime></div></div>
 <div class=card><div class=k>Intrusion alerts</div><div class=v id=sec>-</div><div>Samsung only</div></div>
 <div class=card><div class=k>TV / Charging</div><div class=v id=tvp>-</div><div id=tvd>verde on TV USB</div></div>
@@ -636,10 +636,10 @@ pre{white-space:pre-wrap;word-break:break-word;background:#07100c;border:1px sol
 <button onclick=show('wifi')>Wi-Fi</button><button onclick=show('events')>Events</button>
 <a class=btn href='http://192.168.4.26:8788/'>LAN GUI</a><a class=btn href='http://100.86.112.88:8788/'>Tailnet GUI</a>
 <a class=btn href='/logout'>Logout</a></p>
-<img id=cam alt='verde camera snapshot'><pre id=out>loading...</pre>
+<img id=cam src='/camera/stream' alt='verde camera live stream'><pre id=out>loading...</pre>
 <script>
 const $=id=>document.getElementById(id);
-function snap(){$('cam').src='/camera/snapshot?t='+Date.now();$('cam').onload=()=>{$('cams').textContent='LIVE';$('cams').className='v ok'};$('cam').onerror=()=>{$('cams').textContent='DOWN';$('cams').className='v bad'}}
+function snap(){if(!$('cam').src.includes('/camera/stream'))$('cam').src='/camera/stream';$('cam').onload=()=>{$('cams').textContent='LIVE';$('cams').className='v ok'};$('cam').onerror=()=>{$('cams').textContent='DOWN';$('cams').className='v bad'}}
 async function j(u){let r=await fetch(u);if(r.status==401){location='/login';throw 0}return r.json()}
 async function show(u){try{$('out').textContent=JSON.stringify(await j('/'+u),null,1)}catch(e){}}
 async function all(){ // VPN + network + camera simultaneously
@@ -653,7 +653,7 @@ async function all(){ // VPN + network + camera simultaneously
  else{$('lan').textContent='DOWN';$('lan').className='v bad';$('vpn').textContent='CHECK';$('vpn').className='v bad'}
  if(wf.status=='fulfilled')$('wific').textContent=wf.value.count+' networks now';
 }
-setInterval(snap,2000);setInterval(all,10000);all();
+setInterval(all,10000);all();
 </script></body></html>"""
 
 LOGIN = """<!doctype html><html><head><meta charset=utf-8>
@@ -878,6 +878,17 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200); self.send_header("Content-Type","application/json")
             self.send_header("Set-Cookie","node_session=%s; HttpOnly; SameSite=Lax; Path=/; Max-Age=%d"%(sid,SESSION_TTL))
             self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body.encode()); return
+        if u.path == "/camera/mode":
+            if not allowed_ip(self.client_ip()):
+                intrusion("camera_mode_unknown","critical",self.client_ip(),"Camera mode change from non-Samsung - DENIED")
+                return self.send_body(403,json.dumps({"ok":False,"error":"only the Samsung"}))
+            if not self.authed({}): return self.send_body(401,json.dumps({"ok":False,"error":"session required"}))
+            mode=parse_qs(u.query).get("mode",["balanced"])[0].lower()
+            if mode not in ("boost","balanced","quality"): return self.send_body(400,json.dumps({"ok":False,"error":"mode boost|balanced|quality"}))
+            try:
+                code,body=cam_fetch("/mode?mode="+mode,5); log_event("camera_mode",mode+" by "+self.client_ip())
+                return self.send_body(200 if code==200 else 502, body if code==200 else json.dumps({"ok":False,"error":"VerdeCam mode HTTP %s"%code}))
+            except Exception as e: return self.send_body(502,json.dumps({"ok":False,"error":str(e),"code":"camera_down"}))
         if u.path == "/api/login":
             # v1.5 PRIMARY login: app token -> session cookie. RSA pairing is fallback only.
             ip=self.client_ip(); now=time.time()
@@ -1050,7 +1061,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_body(200, PAGE, "text/html; charset=utf-8")
             if path == "/camera/health":
                 ok,j=cam_health()
-                return self.send_body(200,json.dumps({"ok":ok,"source":"VerdeCam" if ok else "offline","frame_age_s":j.get("frame_age_s"),"restarts":cam_state["restarts"],"version":SERVER_VERSION}))
+                return self.send_body(200,json.dumps({"ok":ok,"source":"VerdeCam" if ok else "offline","frame_age_s":j.get("frame_age_s"),"frame_age_ms":j.get("frame_age_ms"),"mode":j.get("mode"),"fps":j.get("fps"),"target_fps":j.get("target_fps"),"throttled":j.get("throttled"),"temp_c":j.get("temp_c"),"restarts":cam_state["restarts"],"version":SERVER_VERSION}))
+            if path == "/camera/mode":
+                mode=q.get("mode",["balanced"])[0].lower()
+                if mode not in ("boost","balanced","quality"): return self.send_body(400,json.dumps({"ok":False,"error":"mode boost|balanced|quality"}))
+                try:
+                    code,body=cam_fetch("/mode?mode="+mode,5)
+                    log_event("camera_mode",mode+" by "+self.client_ip())
+                    return self.send_body(200 if code==200 else 502, body if code==200 else json.dumps({"ok":False,"error":"VerdeCam mode HTTP %s"%code}))
+                except Exception as e: return self.send_body(502,json.dumps({"ok":False,"error":str(e),"code":"camera_down"}))
             if path in ("/snapshot","/camera/snapshot"):
                 try: return self.send_body(200, cam_snapshot(), "image/jpeg")
                 except Exception as e:
@@ -1059,17 +1078,17 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/camera/stream":
                 # MJPEG relay from VerdeCam localhost; Samsung session already verified above.
                 try:
-                    upstream=socket.create_connection(("127.0.0.1",CAM_PORT),timeout=5)
+                    upstream=socket.create_connection(("127.0.0.1",CAM_PORT),timeout=5); upstream.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1); upstream.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,262144)
                     upstream.sendall(b"GET /stream.mjpg HTTP/1.0\r\nHost: localhost\r\n\r\n")
                     buf=b""
                     while b"\r\n\r\n" not in buf: buf+=upstream.recv(4096)
                     head,_,rest=buf.partition(b"\r\n\r\n")
                     if b" 200" not in head.split(b"\r\n")[0]: raise RuntimeError("VerdeCam stream unavailable")
                     self.send_response(200); self.send_header("Content-Type","multipart/x-mixed-replace; boundary=verdecamframe")
-                    self.send_header("Cache-Control","no-store"); self.end_headers()
+                    self.send_header("Cache-Control","no-store"); self.send_header("X-Accel-Buffering","no"); self.end_headers()
                     if rest: self.wfile.write(rest)
                     while True:
-                        chunk=upstream.recv(65536)
+                        chunk=upstream.recv(262144)
                         if not chunk: break
                         self.wfile.write(chunk); self.wfile.flush()
                     upstream.close(); return
@@ -1102,7 +1121,7 @@ class Handler(BaseHTTPRequestHandler):
                           "bssids_seen_total": len(state["wifi_seen"])}
                 evs=sec_events(100)
                 st.update({"version":SERVER_VERSION,"security":{"unacked":sum(1 for e in evs if not e.get("acked")),"lockdown":load_security()["lockdown"],"tv_adb_open":sec_state["tv_adb"],"verde_adb_tcp":sec_state["verde_adb"],"allowlist_name":load_security()["allowlist"].get("name")},"ip": lan_ip(), "port": PORT, "battery": battery(),
-                           "power": power_state(), "lan": lan_state(), "camera": {"source":"VerdeCam","online":cam_state["online"],"frame_age_s":cam_state["frame_age_s"],"restarts":cam_state["restarts"],"snapshot_url":"/camera/snapshot","stream_url":"/camera/stream"}})
+                           "power": power_state(), "lan": lan_state(), "camera": {"source":"VerdeCam","online":cam_state["online"],"frame_age_s":cam_state["frame_age_s"],"frame_age_ms":cam_state.get("frame_age_ms"),"mode":cam_state.get("mode"),"fps":cam_state.get("fps"),"throttled":cam_state.get("throttled"),"temp_c":cam_state.get("temp_c"),"restarts":cam_state["restarts"],"snapshot_url":"/camera/snapshot","stream_url":"/camera/stream","mode_url":"/camera/mode"}})
                 return self.send_body(200, json.dumps(st))
             return self.send_body(404, json.dumps({"error": "not found"}))
         except Exception as e:

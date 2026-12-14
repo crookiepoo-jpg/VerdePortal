@@ -30,6 +30,22 @@ import java.io.ByteArrayOutputStream
 import java.net.NetworkInterface
 import java.util.concurrent.Executors
 
+object CamPerf {
+    data class Preset(val mode:String,val fps:Int,val quality:Int,val width:Int,val height:Int)
+    fun preset(mode:String):Preset = when(mode.lowercase()){
+        "boost"->Preset("boost",15,55,640,480)
+        "quality"->Preset("quality",5,85,1280,720)
+        else->Preset("balanced",10,70,960,540)
+    }
+    // Thermal/battery guard: no true overclock; auto-throttle instead of cooking verde.
+    fun effectiveFps(mode:String,tempC:Double,batteryPct:Int,charging:Boolean):Int{
+        var fps=preset(mode).fps
+        if(tempC>=44) fps=minOf(fps,3) else if(tempC>=42) fps=minOf(fps,5) else if(tempC>=40) fps=minOf(fps,8)
+        if(!charging && batteryPct in 0..19) fps=minOf(fps,3) else if(!charging && batteryPct in 0..29) fps=minOf(fps,5)
+        return fps
+    }
+    fun shouldAccept(now:Long,last:Long,fps:Int):Boolean = last==0L || now-last >= 1000L/fps.coerceIn(1,30)
+}
 object CamDetect {
     fun localIps(): List<String> = try {
         NetworkInterface.getNetworkInterfaces().toList().flatMap { it.inetAddresses.toList() }
@@ -82,7 +98,10 @@ fun CameraScreen() {
     var running by remember { mutableStateOf(FrameStore.running) }
     var facing by remember { mutableIntStateOf(prefs.getInt("cam_facing", CameraSelector.LENS_FACING_BACK)) }
     var quality by remember { mutableIntStateOf(prefs.getInt("cam_quality", 70)) }
-    var fps by remember { mutableIntStateOf(prefs.getInt("cam_fps", 5)) }
+    var fps by remember { mutableIntStateOf(prefs.getInt("cam_fps", 10)) }
+    var camMode by remember { mutableStateOf(prefs.getString("cam_mode_perf", "balanced") ?: "balanced") }
+    var camW by remember { mutableIntStateOf(prefs.getInt("cam_w", 960)) }
+    var camH by remember { mutableIntStateOf(prefs.getInt("cam_h", 540)) }
     var status by remember { mutableStateOf("detecting camera…") }
     var frameAge by remember { mutableLongStateOf(-1) }
     var restarts by remember { mutableIntStateOf(0) }
@@ -116,7 +135,7 @@ fun CameraScreen() {
         // Self-healing: auto-start if it was running before / first install on verde.
         if (prefs.getBoolean("cam_autostart", true)) startAll()
     }
-    LaunchedEffect(bindTick, facing, quality, fps) {
+    LaunchedEffect(bindTick, facing, quality, fps, camW, camH) {
         if (!running) return@LaunchedEffect
         val providerFuture = ProcessCameraProvider.getInstance(ctx)
         providerFuture.addListener({
@@ -124,12 +143,12 @@ fun CameraScreen() {
                 val provider = providerFuture.get()
                 val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
                 val analysis = ImageAnalysis.Builder()
-                    .setTargetResolution(android.util.Size(640, 480))
+                    .setTargetResolution(android.util.Size(camW, camH))
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
                 analysis.setAnalyzer(executor) { img ->
                   try {
                     val now = System.currentTimeMillis()
-                    if (now - lastFrameAt >= 1000L / fps.coerceIn(1, 15)) {
+                    if (CamPerf.shouldAccept(now, lastFrameAt, fps)) {
                         lastFrameAt = now
                         imageToJpeg(img, quality)?.let { (jpeg, luma) ->
                             val prev = prevLuma
@@ -199,10 +218,15 @@ fun CameraScreen() {
                 OutlinedButton(onClick = { bindTick++; status = "Manual camera restart…" }, modifier = Modifier.weight(1f)) { Text("Restart camera") }
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("boost","balanced","quality").forEach { m ->
+                    FilterChip(selected = camMode == m, onClick = { val pr=CamPerf.preset(m); camMode=m; fps=pr.fps; quality=pr.quality; camW=pr.width; camH=pr.height; prefs.edit().putString("cam_mode_perf",m).putInt("cam_fps",fps).putInt("cam_quality",quality).putInt("cam_w",camW).putInt("cam_h",camH).apply(); if (running) bindTick++ }, label = { Text(m.uppercase()) })
+                }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(50, 70, 85).forEach { q ->
                     FilterChip(selected = quality == q, onClick = { quality = q; prefs.edit().putInt("cam_quality", q).apply(); if (running) bindTick++ }, label = { Text("Q$q") })
                 }
-                listOf(2, 5, 10).forEach { f ->
+                listOf(5, 10, 15).forEach { f ->
                     FilterChip(selected = fps == f, onClick = { fps = f; prefs.edit().putInt("cam_fps", f).apply(); if (running) bindTick++ }, label = { Text("${f}fps") })
                 }
             }

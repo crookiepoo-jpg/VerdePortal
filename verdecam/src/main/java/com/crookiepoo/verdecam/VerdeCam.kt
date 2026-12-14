@@ -29,6 +29,15 @@ object CamState {
     @Volatile var frameAt = 0L
     @Volatile var status = "starting"
     @Volatile var restarts = 0
+    @Volatile var mode = "balanced"
+    @Volatile var fps = 0.0
+    @Volatile var dropped = 0L
+    @Volatile var captured = 0L
+    @Volatile var tempC = 0.0
+    @Volatile var throttled = false
+    @Volatile var lockAeAf = false
+    fun preset(): Triple<Int,Int,Int> = when(mode){ "boost"->Triple(640,55,15); "quality"->Triple(1280,85,5); else->Triple(960,70,10) }
+    fun effectiveFps(): Int { var f=preset().third; if(tempC>=44) f=minOf(f,3) else if(tempC>=42) f=minOf(f,5) else if(tempC>=40) f=minOf(f,8); throttled=f<preset().third; return f }
     fun frameAgeS(): Long = if (frameAt == 0L) -1 else (System.currentTimeMillis() - frameAt) / 1000
 }
 
@@ -67,7 +76,9 @@ class CamService : Service() {
     @Volatile private var opening = false
     @Volatile private var reopenPending = false
     @Volatile private var serverSock: ServerSocket? = null
-    private val handlerThread = HandlerThread("verdecam").apply { start() }
+    private val handlerThread = HandlerThread("verdecam", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
+    private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile private var lastAccepted = 0L
     private val handler = Handler(handlerThread.looper)
 
     override fun onBind(intent: Intent?) = null
@@ -81,6 +92,8 @@ class CamService : Service() {
             if (Build.VERSION.SDK_INT >= 34) startForeground(42, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
             else startForeground(42, n)
         } catch (e: Exception) { Log.w("VerdeCam", "FGS start: ${e.message}") }
+        CamState.mode = getSharedPreferences("verdecam", MODE_PRIVATE).getString("mode", "balanced") ?: "balanced"
+        try { val pm=getSystemService(PowerManager::class.java); wakeLock=pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"verdecam:stream").apply{ setReferenceCounted(false); acquire(6*60*60*1000L) } } catch(e:Exception){}
         if (!running) {
             running = true
             bg.execute { httpLoop() }
@@ -112,15 +125,24 @@ class CamService : Service() {
             val sizes = mgr.getCameraCharacteristics(id)
                 .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
                 ?.getOutputSizes(ImageFormat.JPEG)?.toList() ?: emptyList()
-            val size = sizes.filter { it.width <= 1280 && it.height <= 720 }
+            val maxW = CamState.preset().first
+            val size = sizes.filter { it.width <= maxW }
                 .maxByOrNull { it.width * it.height } ?: sizes.minByOrNull { it.width * it.height }
-            val r = ImageReader.newInstance(size?.width ?: 640, size?.height ?: 480, ImageFormat.JPEG, 3); reader = r
+            val r = ImageReader.newInstance(size?.width ?: 640, size?.height ?: 480, ImageFormat.JPEG, 2); reader = r
             r.setOnImageAvailableListener({ rd ->
                 try {
                     val img = rd.acquireLatestImage() ?: return@setOnImageAvailableListener
+                    val now = System.currentTimeMillis()
+                    // Latest-frame only, no backlog: drop frames above target fps.
+                    if (lastAccepted != 0L && now - lastAccepted < 1000L / CamState.effectiveFps()) { CamState.dropped++; img.close(); return@setOnImageAvailableListener }
                     val buf = img.planes[0].buffer; val bytes = ByteArray(buf.remaining()); buf.get(bytes)
                     img.close()
-                    if (bytes.size > 1000) { CamState.jpeg.set(bytes); CamState.frameAt = System.currentTimeMillis(); CamState.status = "live" }
+                    if (bytes.size > 1000) {
+                        val dt = if (lastAccepted==0L) 0 else now-lastAccepted
+                        if (dt>0) CamState.fps = CamState.fps*0.7 + (1000.0/dt)*0.3
+                        lastAccepted = now; CamState.captured++
+                        CamState.jpeg.set(bytes); CamState.frameAt = now; CamState.status = "live ${CamState.mode}" + if(CamState.throttled) " throttled" else ""
+                    }
                 } catch (e: Exception) { Log.w("VerdeCam", "frame: ${e.message}") }
             }, handler)
             mgr.openCamera(id, object : CameraDevice.StateCallback() {
@@ -133,7 +155,11 @@ class CamService : Service() {
                                 session = s
                                 val req = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
                                 req.addTarget(r.surface)
-                                req.set(CaptureRequest.JPEG_QUALITY, 80.toByte())
+                                req.set(CaptureRequest.JPEG_QUALITY, CamState.preset().second.toByte())
+                                req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                                req.set(CaptureRequest.CONTROL_AE_LOCK, CamState.lockAeAf)
+                                req.set(CaptureRequest.CONTROL_AF_LOCK, CamState.lockAeAf)
+                                try { req.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, android.util.Range(CamState.effectiveFps(), CamState.effectiveFps())) } catch(e:Exception){}
                                 req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                                 s.setRepeatingRequest(req.build(), null, handler)
                                 CamState.status = "live"
@@ -162,7 +188,8 @@ class CamService : Service() {
 
     private fun watchdogLoop() {
         while (running) {
-            Thread.sleep(10000)
+            Thread.sleep(5000)
+            try { val bi=registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)); CamState.tempC=(bi?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE,0)?:0)/10.0 } catch(e:Exception){}
             val age = CamState.frameAgeS()
             if (age > 20) reopenCamera("stale frame ${age}s")
         }
@@ -186,7 +213,7 @@ class CamService : Service() {
 
     private fun handle(sock: Socket) {
         try {
-            sock.soTimeout = 10000
+            sock.soTimeout = 10000; sock.tcpNoDelay = true; try{sock.sendBufferSize=262144}catch(e:Exception){}
             val readerIn = BufferedReader(InputStreamReader(sock.getInputStream()))
             val line = readerIn.readLine() ?: return
             val path = line.split(" ").getOrNull(1) ?: "/"
@@ -195,8 +222,19 @@ class CamService : Service() {
                 path.startsWith("/health") -> {
                     val age = CamState.frameAgeS()
                     val body = org.json.JSONObject().put("ok", age in 0..20).put("frame_age_s", age)
+                        .put("frame_age_ms", if(CamState.frameAt==0L)-1 else System.currentTimeMillis()-CamState.frameAt)
+                        .put("mode", CamState.mode).put("fps", Math.round(CamState.fps*10)/10.0).put("target_fps", CamState.effectiveFps())
+                        .put("frame_bytes", CamState.jpeg.get()?.size ?: 0).put("dropped", CamState.dropped).put("captured", CamState.captured)
+                        .put("temp_c", CamState.tempC).put("throttled", CamState.throttled).put("lock_ae_af", CamState.lockAeAf)
                         .put("status", CamState.status).put("restarts", CamState.restarts).toString()
                     respond(out, 200, "application/json", body.toByteArray())
+                }
+                path.startsWith("/mode") -> {
+                    val m = path.substringAfter("mode=","").substringBefore("&").lowercase()
+                    if (m in listOf("boost","balanced","quality")) { CamState.mode=m; getSharedPreferences("verdecam", MODE_PRIVATE).edit().putString("mode",m).apply(); reopenCamera("mode $m") }
+                    if (path.contains("lock=1")) { CamState.lockAeAf=true; reopenCamera("ae/af lock") }
+                    if (path.contains("lock=0")) { CamState.lockAeAf=false; reopenCamera("ae/af unlock") }
+                    respond(out, 200, "application/json", org.json.JSONObject().put("ok",true).put("mode",CamState.mode).put("target_fps",CamState.effectiveFps()).put("lock_ae_af",CamState.lockAeAf).toString().toByteArray())
                 }
                 path.startsWith("/snapshot") -> {
                     val jpg = CamState.jpeg.get()
@@ -210,10 +248,10 @@ class CamService : Service() {
                         val jpg = CamState.jpeg.get()
                         if (jpg != null && CamState.frameAt != last) {
                             last = CamState.frameAt
-                            out.write("--verdecamframe\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpg.size}\r\n\r\n".toByteArray())
+                            out.write("--verdecamframe\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpg.size}\r\nX-Frame-Ts: ${CamState.frameAt}\r\n\r\n".toByteArray())
                             out.write(jpg); out.write("\r\n".toByteArray()); out.flush()
                         }
-                        Thread.sleep(400)
+                        Thread.sleep(12)
                     }
                 }
                 else -> respond(out, 404, "application/json", """{"error":"not found"}""".toByteArray())
@@ -232,7 +270,7 @@ class CamService : Service() {
         running = false
         try { serverSock?.close() } catch (e: Exception) {}
         try { session?.close(); camera?.close(); reader?.close() } catch (e: Exception) {}
-        bg.shutdownNow(); handlerThread.quitSafely(); super.onDestroy()
+        try{wakeLock?.release()}catch(e:Exception){}; bg.shutdownNow(); handlerThread.quitSafely(); super.onDestroy()
     }
 
     companion object {

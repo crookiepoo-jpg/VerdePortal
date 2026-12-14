@@ -163,7 +163,7 @@ class CamService : Service() {
     }
 
     private fun statusJson(): String = JSONObject()
-        .put("app", "VerdePortalCamera").put("version", "1.6.1").put("running", FrameStore.running)
+        .put("app", "VerdePortalCamera").put("version", "1.7.0").put("running", FrameStore.running)
         .put("frame_age_ms", if (FrameStore.ts == 0L) -1 else System.currentTimeMillis() - FrameStore.ts)
         .put("motion", FrameStore.motion).put("motion_events", FrameStore.motionEvents)
         .put("last_motion", FrameStore.lastMotion).put("clients", FrameStore.clients)
@@ -183,9 +183,9 @@ class CamService : Service() {
                 val j = FrameStore.jpeg; val t = FrameStore.ts
                 if (j != null && t != last) {
                     last = t
-                    out.write("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${j.size}\r\n\r\n".toByteArray())
+                    out.write("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${j.size}\r\nX-Frame-Ts: $t\r\n\r\n".toByteArray())
                     out.write(j); out.write("\r\n".toByteArray()); out.flush()
-                } else Thread.sleep(80)
+                } else Thread.sleep(12)
             }
         } catch (e: Exception) {
         } finally { FrameStore.clients-- }
