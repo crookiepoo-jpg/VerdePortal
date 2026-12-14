@@ -36,7 +36,7 @@ die()  { printf '\n\033[1;31mFAILED at step: %s\033[0m\n  %s\n  Fix that, then r
 clear_clip() { command -v termux-clipboard-set >/dev/null 2>&1 && printf '' | termux-clipboard-set 2>/dev/null; return 0; }
 pause() { printf '\n>>> %s\n>>> Press Enter when done... ' "$1"; read -r _ || true; }
 
-# ---------- verde Termux driving (v1.3.1: NEVER semicolons in ADB typing) ----------
+# ---------- verde Termux driving (v1.3.2 Tailscale auto-fix; NEVER semicolons in ADB typing) ----------
 # Root cause of v1.3.0 failure: 'tmux kill...; pkill...; pkill...' typed via ADB input text
 # was split by verde /system/bin/sh on ';' - kills failed in sh, old server kept running.
 # Rule: ONE command per vtype call, no shell metacharacters, Termux focus verified first.
@@ -83,6 +83,50 @@ wait_version() {
     sleep 2
   done
   die "OLD SERVER STILL RUNNING on verde: /version returned '${v:-empty}', expected v$ZIPVER. Restart did not land in Termux. On verde Termux run EACH line separately:  pkill -f node_server.py   THEN   tmux new -d -s oldnode bash ~/oldphone-node/start-node.sh   THEN rerun this script."
+}
+
+# ---------- Tailscale auto-fix (v1.3.2) ----------
+open_tailscale_apps() {
+  warn "opening Tailscale on Samsung + verde - ensure both ON, same account, Always-on VPN (verde: Settings > Network > VPN > Tailscale > Always-on)"
+  command -v monkey >/dev/null 2>&1 && monkey -p com.tailscale.ipn -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
+  adb -s "$VERDE_LAN:5555" shell monkey -p com.tailscale.ipn -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
+  sleep 3
+}
+tailnet_status_once() {
+  STT_OUT=$(curl -s -m 15 -w '\n%{http_code}' -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_TAIL:$PORT/status" 2>/dev/null)
+  STT_CODE=$(printf %s "$STT_OUT" | tail -1); STT=$(printf %s "$STT_OUT" | sed '$d')
+  [ "$STT_CODE" = 200 ] || return 1
+  case "$STT" in *'"security"'*) return 0;; *) return 1;; esac
+}
+verify_tailnet_status() { # retries: tailnet + battery/status can be slow, never one 5s shot
+  local i
+  for i in 1 2 3 4; do
+    tailnet_status_once && return 0
+    warn "tailnet /status try $i/4: HTTP ${STT_CODE:-none} body '${STT:-empty}'"
+    sleep 3
+  done
+  return 1
+}
+reseed_allowlist_restart() {
+  warn "auto-fix: re-seeding Samsung allowlist (union, never overwrite) via ADB helper + restart node"
+  printf %s "$NODE_TOKEN" > "$HOME/.verde-new-token.tmp"; chmod 600 "$HOME/.verde-new-token.tmp"
+  adb -s "$VERDE_LAN:5555" push "$HOME/.verde-new-token.tmp" /sdcard/Download/.verde-new-token.tmp >/dev/null || die "TAILSCALE AUTO-FIX FAILED: token tmp push to verde failed"
+  adb -s "$VERDE_LAN:5555" push "$HOME/.verde-apply.py" /sdcard/Download/.verde-apply.py >/dev/null || die "TAILSCALE AUTO-FIX FAILED: helper push to verde failed"
+  rm -f "$HOME/.verde-new-token.tmp"
+  focus_termux
+  adb -s "$VERDE_LAN:5555" shell input keycombination 113 31; sleep 1
+  vtype "python3%s~/storage/downloads/.verde-apply.py%s$SAMSUNG_LAN%s$SAMSUNG_TAIL" 2
+  restart_node
+  wait_version
+}
+ensure_tailnet_status() {
+  if verify_tailnet_status; then ok "status OK (tailnet) HTTP 200 - Samsung auto-login route verified"; return 0; fi
+  reseed_allowlist_restart
+  if verify_tailnet_status; then ok "status OK (tailnet) HTTP 200 after allowlist re-seed + restart"; return 0; fi
+  open_tailscale_apps
+  pause "Tailscale opened on both phones. Turn it ON on BOTH (verde Always-on VPN), wait until verde shows online, then return here."
+  if verify_tailnet_status; then ok "status OK (tailnet) HTTP 200 after Tailscale app check"; return 0; fi
+  die "TAILSCALE STATUS FAILED: authenticated /status via tailnet still HTTP ${STT_CODE:-none} body '${STT:-empty}' after retries + allowlist re-seed + restart + Tailscale app check. Samsung tailnet=$SAMSUNG_TAIL verde tailnet=$VERDE_TAIL. Check both phones online in Tailscale app (same account), verde Always-on VPN, then rerun (idempotent)."
 }
 
 # ---------- pure helpers (self-tested) ----------
@@ -140,7 +184,8 @@ if ! valid_tailnet "${SAMSUNG_TAIL:-}"; then
   SAMSUNG_TAIL=$( { ip -4 -o addr 2>/dev/null; ifconfig 2>/dev/null; } | grep -oE '100\.[0-9]+\.[0-9]+\.[0-9]+' | grep -v "^$VERDE_TAIL\$" | head -1)
 fi
 if ! valid_tailnet "${SAMSUNG_TAIL:-}"; then
-  warn "could not auto-detect Samsung tailnet IP (Tailscale app has no CLI in Termux)"
+  warn "could not auto-detect Samsung tailnet IP (Tailscale app has no CLI in Termux) - opening Tailscale app"
+  command -v monkey >/dev/null 2>&1 && monkey -p com.tailscale.ipn -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; sleep 2
   printf '  Open Tailscale app, note THIS phone (galaxy-a42-5g) 100.x address.\n  Samsung tailnet IP: '
   read -r SAMSUNG_TAIL || true
   valid_tailnet "${SAMSUNG_TAIL:-}" || die "not a valid Samsung tailnet IP: '${SAMSUNG_TAIL:-}' (must be 100.64-127.x.x, not verde $VERDE_TAIL). Turn Tailscale ON and rerun."
@@ -240,13 +285,26 @@ env.write_text("\n".join(out) + "\n"); os.chmod(env, 0o600)
 base.mkdir(exist_ok=True); secf = base/"security.json"
 try: sec = json.loads(secf.read_text())
 except Exception: sec = {}
-a = sec.setdefault("allowlist", {})
-a.setdefault("name", "Samsung Galaxy A42 (only device)")
-for key, val in (("lan_ips", lan), ("tailnet_ips", tail)):
-    lst = a.setdefault(key, [])
-    if val and val not in lst: lst.append(val)
-for key in ("macs", "learned_ips", "paired_device_ids"): a.setdefault(key, [])
-sec.setdefault("lockdown", False)
+if not isinstance(sec, dict): sec = {}
+saved = sec.get("allowlist") if isinstance(sec.get("allowlist"), dict) else {}
+def union(*lists):
+    out = []
+    for lst in lists:
+        if isinstance(lst, str): lst = [lst]
+        if not isinstance(lst, (list, tuple)): continue
+        for v in lst:
+            v = str(v).strip()
+            if v and v not in out: out.append(v)
+    return out
+# UNION seeded Samsung + saved + detected: empty/stale saved list can NEVER evict Samsung.
+a = {"name": saved.get("name") or "Samsung Galaxy A42 (only device)",
+     "lan_ips": union(["192.168.4.28"], saved.get("lan_ips"), [lan]),
+     "tailnet_ips": union(["100.68.211.98"], saved.get("tailnet_ips"), [tail]),
+     "macs": union(saved.get("macs")),
+     "learned_ips": union(saved.get("learned_ips")),
+     "paired_device_ids": union(saved.get("paired_device_ids"))}
+sec["allowlist"] = a
+sec["lockdown"] = bool(sec.get("lockdown", False))
 tmp = str(secf) + ".tmp"; pathlib.Path(tmp).write_text(json.dumps(sec, indent=1)); os.replace(tmp, secf)
 os.chmod(secf, 0o600)
 for f in (dl/".verde-new-token.tmp", dl/".verde-apply.py"):
@@ -309,6 +367,10 @@ else
   check_token_sync || die "token sync STILL failing after re-sync: HTTP ${TS_CODE:-none} body '${TS_OUT:-empty}'. Verde Termux: check ~/.node.env exists (do NOT cat it / screenshot it), tail ~/oldphone-node/node.log, then rerun."
   ok "token re-synced: authenticated /status 200 from Samsung"
 fi
+
+# ---------- 5c. Tailscale auto-fix: tailnet /status MUST be 200 ----------
+step "5c/10 Tailscale auto-fix (tailnet /status must be 200)"
+ensure_tailnet_status
 
 # ---------- 6. Approve endpoint must be 200 from Samsung (the 401 fix) ----------
 step "6/10 Approve endpoint from Samsung (was 401, must be 200)"
@@ -377,7 +439,7 @@ fi
 # ---------- 7. Already paired? ----------
 step "7/10 Pairing state"
 auth_get() { curl -s -m 5 -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_LAN:$PORT$1" 2>/dev/null; }
-auth_get_tail() { curl -s -m 5 -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_TAIL:$PORT$1" 2>/dev/null; }
+auth_get_tail() { curl -s -m 15 -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_TAIL:$PORT$1" 2>/dev/null; }
 paired_count() { auth_get /handshake/devices | python3 -c 'import json,sys
 try: d=json.load(sys.stdin); print(sum(1 for x in d.get("devices",[]) if not x.get("revoked")))
 except Exception: print(0)' 2>/dev/null; }
@@ -432,12 +494,11 @@ step "9/10 Verify status, security, intrusion denied"
 ST=$(auth_get /status)
 case "$ST" in *'"security"'*) ok "status OK (LAN): $(printf %s "$ST" | head -c 220)";; *) die "authenticated /status failed: '${ST:-empty}'";; esac
 case "$ST" in *"\"version\": \"$ZIPVER\""*|*"\"version\":\"$ZIPVER\""*) ok "server version in /status = v$ZIPVER";; *) die "/status version mismatch (old server?): $(printf %s "$ST" | head -c 200)";; esac
-STT=$(auth_get_tail /status)
-case "$STT" in *'"security"'*) ok "status OK (tailnet) - Samsung auto-login route verified";; *) die "authenticated /status via tailnet failed: '${STT:-empty}' - Tailscale ON? Samsung tailnet $SAMSUNG_TAIL allowlisted?";; esac
+ensure_tailnet_status
 SE=$(auth_get /security/events)
 case "$SE" in *'"unacked"'*) ok "security events OK: $(printf %s "$SE" | head -c 160)";; *) die "/security/events failed: '${SE:-empty}'";; esac
 AL=$(auth_get /security/allowlist)
-case "$AL" in *"$SAMSUNG_TAIL"*) ok "allowlist contains Samsung tailnet $SAMSUNG_TAIL";; *) warn "allowlist response did not show $SAMSUNG_TAIL: $(printf %s "$AL" | head -c 200)";; esac
+case "$AL" in *"$SAMSUNG_TAIL"*) ok "allowlist contains Samsung tailnet $SAMSUNG_TAIL";; *) die "ALLOWLIST FAILED: response did not show Samsung tailnet $SAMSUNG_TAIL: $(printf %s "$AL" | head -c 200)";; esac
 UC=$(code "http://$VERDE_TAIL:$PORT/security/events")
 [ "$UC" = 401 ] && ok "unauthenticated security access denied (401)" || die "unauthenticated /security/events = $UC, expected 401"
 UC2=$(code "http://$VERDE_TAIL:$PORT/snapshot")

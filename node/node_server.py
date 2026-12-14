@@ -10,7 +10,7 @@ BASE = os.path.join(HOME, "oldphone-node")
 EVENTS = os.path.join(BASE, "events.log")
 SNAP = os.path.join(BASE, "snapshot.jpg")
 PORT = int(os.environ.get("NODE_PORT", "8788"))
-SERVER_VERSION = "1.3.1"  # master script verifies this after restart; old server = fail loud
+SERVER_VERSION = "1.3.2"  # master script verifies this after restart; old server = fail loud
 TOKEN = os.environ.get("NODE_TOKEN", "")
 ALERT_URL = os.environ.get("ALERT_URL", "http://192.168.4.28:8787/tv-event")  # main Samsung receiver
 MOCK = os.environ.get("NODE_MOCK", "") == "1"
@@ -171,23 +171,42 @@ SEC_FILE=os.path.join(BASE,"security.json"); SEC_EVENTS=os.path.join(BASE,"secur
 TV_IP=os.environ.get("TV_IP","192.168.4.23"); VERDE_IPS={"192.168.4.26","100.86.112.88","127.0.0.1","::1"}
 TRUST_XFF=os.environ.get("NODE_TRUST_XFF","")=="1"  # mock tests only; NEVER enable in production
 sec_lock=threading.Lock(); sec_state={"tv_adb":None,"verde_adb":None,"seen_conn":set(),"alert_last":{}}
+SEEDED_ALLOWLIST={"lan_ips":["192.168.4.28"],"tailnet_ips":["100.68.211.98"]}
+def _union(*lists):
+    out=[]
+    for lst in lists:
+        if isinstance(lst,str): lst=[lst]
+        if not isinstance(lst,(list,tuple)): continue
+        for v in lst:
+            v=str(v).strip()
+            if v and v not in out: out.append(v)
+    return out
+def merge_allowlist(saved_allow=None, extra=None):
+    """Union seeded Samsung IPs + saved + extra. Never loses Samsung LAN/tailnet/learned."""
+    saved_allow=saved_allow if isinstance(saved_allow,dict) else {}
+    extra=extra if isinstance(extra,dict) else {}
+    a={"name":saved_allow.get("name") or "Samsung Galaxy A42 (only device)"}
+    for key in ("lan_ips","tailnet_ips","macs","learned_ips","paired_device_ids"):
+        a[key]=_union(SEEDED_ALLOWLIST.get(key,[]),saved_allow.get(key,[]),extra.get(key,[]))
+    return a
 def load_security():
-    d={"allowlist":{"name":"Samsung Galaxy A42 (only device)","lan_ips":["192.168.4.28"],"tailnet_ips":["100.68.211.98"],"macs":[],"learned_ips":[],"paired_device_ids":[]},"lockdown":False}
+    d={"allowlist":merge_allowlist(),"lockdown":False}
     try:
         saved=json.load(open(SEC_FILE))
         if isinstance(saved,dict):
-            d["allowlist"].update(saved.get("allowlist",{})); d["lockdown"]=bool(saved.get("lockdown",False))
-            for _ip in ("192.168.4.28",):
-                if _ip not in d["allowlist"].setdefault("lan_ips",[]): d["allowlist"]["lan_ips"].append(_ip)
-            for _ip in ("100.68.211.98",):
-                if _ip not in d["allowlist"].setdefault("tailnet_ips",[]): d["allowlist"]["tailnet_ips"].append(_ip)
+            d["allowlist"]=merge_allowlist(saved.get("allowlist",{}))
+            d["lockdown"]=bool(saved.get("lockdown",False))
     except Exception: pass
     return d
 def save_security(d):
+    # Re-union seeded on EVERY save: a stale/empty saved list can never evict the Samsung.
+    d=dict(d or {}); d["allowlist"]=merge_allowlist(d.get("allowlist",{})); d["lockdown"]=bool(d.get("lockdown",False))
     os.makedirs(BASE,exist_ok=True); tmp=SEC_FILE+".tmp"
-    json.dump(d,open(tmp,"w"),indent=1); os.replace(tmp,SEC_FILE)
+    with open(tmp,"w") as f: json.dump(d,f,indent=1)
+    os.replace(tmp,SEC_FILE)
     try: os.chmod(SEC_FILE,0o600)
     except OSError: pass
+    return d
 def allowed_ip(ip):
     if ip in VERDE_IPS: return True
     a=load_security()["allowlist"]
@@ -379,11 +398,14 @@ def wifi_scan():
     except ValueError:
         return []
 
+_battery_cache={"ts":0,"val":{}}
 def battery():
     if MOCK: return {"percentage": 100, "status": "CHARGING"}
-    rc, out, _ = run(["termux-battery-status"], timeout=10)
-    try: return json.loads(out) if rc == 0 else {}
-    except ValueError: return {}
+    if time.time()-_battery_cache["ts"]<60: return _battery_cache["val"]
+    rc, out, _ = run(["termux-battery-status"], timeout=3)
+    try: val=json.loads(out) if rc == 0 else {}
+    except ValueError: val={}
+    _battery_cache.update(ts=time.time(),val=val); return val
 
 def ip_webcam_url():
     """True video option: IP Webcam app (com.pas.webcam) serves MJPEG on :8080."""
@@ -606,7 +628,7 @@ class Handler(BaseHTTPRequestHandler):
                     d=load_security(); a=d["allowlist"]; act=str(data.get("action","")); val=str(data.get("value","")).strip()
                     field={"add_ip":"lan_ips","add_tailnet_ip":"tailnet_ips","add_mac":"macs"}.get(act)
                     if field and val and val not in a[field]: a[field].append(val)
-                    if act=="remove_ip":
+                    if act=="remove_ip" and val not in SEEDED_ALLOWLIST["lan_ips"]+SEEDED_ALLOWLIST["tailnet_ips"]:
                         for f in ("lan_ips","tailnet_ips","learned_ips"):
                             if val in a[f]: a[f].remove(val)
                     if act=="reset_samsung_only":
@@ -828,6 +850,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     os.makedirs(BASE, exist_ok=True)
+    try: save_security(load_security())  # persist union-merged allowlist (seeded Samsung IPs restored)
+    except Exception: pass
     if not TOKEN:
         print("NODE_TOKEN empty - refusing to start (set ~/.node.env)"); return 2
     threading.Thread(target=scan_loop, daemon=True).start()

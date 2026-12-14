@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# v1.3.1 restart-actually-restarts + version/token verify (v1.3 approval overhaul): push server, kill old node reliably, restart, verify approve+pending.
+# v1.3.2 Tailscale auto-fix (union allowlist, tailnet status 200) + restart-actually-restarts + version/token verify (v1.3 approval overhaul): push server, kill old node reliably, restart, verify approve+pending.
 # Pairing: Samsung PAIR tap -> verde APPROVE tap OR verde-complete.sh ADB auto-approve OR approve-now.sh on verde.
 set -u
 LAN=192.168.4.26; TAIL=100.86.112.88; PORT=8788
@@ -11,7 +11,7 @@ adb connect $LAN:5555 || { echo "ADB to verde failed - wireless debugging on?"; 
 adb -s $LAN:5555 push "$SRC/node/node_server.py" /sdcard/Download/node_server.py
 adb -s $LAN:5555 push "$SRC/scripts/start-node.sh" /sdcard/Download/start-node.sh
 adb -s $LAN:5555 push "$SRC/scripts/approve-now.sh" /sdcard/Download/approve-now.sh
-# v1.3.1: focus verified, ONE command per ADB typing, NO semicolons
+# focus verified, ONE command per ADB typing, NO semicolons
 # (semicolons were split by verde /system/bin/sh - kills never reached Termux, old server survived).
 vtype() { case "$1" in *';'*|*'&'*|*'|'*) echo "refusing ADB-type metachars: $1"; exit 1;; esac
   adb -s $LAN:5555 shell input text "$1"; adb -s $LAN:5555 shell input keyevent 66; sleep "${2:-1}"; }
@@ -41,11 +41,13 @@ for i in $(seq 1 15); do
 done
 case "$VER" in *"\"version\": \"$WANT\""*|*"\"version\":\"$WANT\""*) echo "NEW server v$WANT verified live: $VER";;
   *) echo "FAILED: OLD SERVER STILL RUNNING - /version='${VER:-empty}' expected v$WANT. On verde Termux run each line separately: pkill -f node_server.py THEN tmux new -d -s oldnode bash ~/oldphone-node/start-node.sh THEN rerun."; exit 1;; esac
-ST=$(curl -s -m 4 -w '\n%{http_code}' -H "X-Node-Token: $NODE_TOKEN" http://$LAN:$PORT/status 2>/dev/null)
+ST=$(curl -s -m 15 -w '\n%{http_code}' -H "X-Node-Token: $NODE_TOKEN" http://$LAN:$PORT/status 2>/dev/null)
 case "$ST" in *'"security"'*200) echo "token in sync: authenticated /status 200";;
   *) echo "FAILED: authenticated /status not 200: $ST - token mismatch, run verde-complete.sh (re-syncs token)."; exit 1;; esac
 echo "LAN:     $(curl -s -m 4 http://$LAN:$PORT/health)"
-echo "Tailnet: $(curl -s -m 4 http://$TAIL:$PORT/health)"
+echo "Tailnet: $(curl -s -m 15 http://$TAIL:$PORT/health)"
+TST=$(curl -s -m 15 -w '\n%{http_code}' -H "X-Node-Token: $NODE_TOKEN" http://$TAIL:$PORT/status)
+case "$TST" in *'"security"'*200) echo "tailnet /status 200 OK";; *) echo "FAILED: TAILSCALE STATUS FAILED: tailnet /status not 200: $TST - run verde-complete.sh (auto re-seeds allowlist + restart + opens Tailscale)"; exit 1;; esac
 echo "Handshake: $(curl -s -m 4 http://$TAIL:$PORT/handshake/challenge | head -c 120)"
 # v1.2 single APPROVE button: open approve screen on verde, app auto-requests on launch
 adb -s $LAN:5555 shell am start -a android.intent.action.VIEW -d "http://127.0.0.1:$PORT/approve" >/dev/null 2>&1 || true

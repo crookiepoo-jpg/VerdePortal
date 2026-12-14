@@ -38,3 +38,9 @@
 - Token sync verified: authenticated /status 200 with Samsung env token; empty/401 triggers one automatic re-sync (push token+helper, restart, re-verify), then fail loud. Token never printed.
 - Simulated pair test must PASS (pending -> ADB approve -> handshake -> revoke) or script fails loud — no more warn-and-continue. Missing openssl also fails loud.
 - Samsung-only + intrusion verified every run: Samsung LAN+tailnet approve 200, unauth security/camera 401, TV (unknown) approve 403 AND intrusion event recorded; security events endpoint authenticated.
+
+## v1.3.2 — Tailscale auto-fix (allowlist union, tailnet status must be 200)
+- Allowlist merge is now UNION everywhere (server load/save/startup, verde helper): seeded Samsung LAN 192.168.4.28 + tailnet 100.68.211.98 + saved + detected + learned. Empty/stale saved security.json can never evict the Samsung; merged allowlist persisted on startup and every save; seeded IPs cannot be removed via allowlist admin.
+- Master verde-complete.sh auto-fixes Tailscale: detects Samsung tailnet IP (opens Tailscale app if detection fails), verifies tailnet health + authenticated /status with retries (15s, was one 5s shot), on empty/403 auto re-seeds allowlist via ADB helper + focus-verified restart (no semicolon typing) + re-verifies, then opens Tailscale on Samsung+verde with Always-on guidance and retries. Still failing = fail loud named TAILSCALE STATUS FAILED with HTTP code/body.
+- /status battery cached 60s / 3s timeout (termux-battery-status could block 10s > curl timeout = empty tailnet status).
+- Samsung-only + intrusion preserved: unknown approve/version 403 + intrusion event, unauth security/camera 401.
