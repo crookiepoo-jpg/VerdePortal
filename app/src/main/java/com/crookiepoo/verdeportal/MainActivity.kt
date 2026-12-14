@@ -193,11 +193,6 @@ fun Portal(pairToken: MutableState<String?>) {
     }
 
     // v1.2: tap Pair -> verde shows ONE huge APPROVE button -> auto handshake/login. No token/QR/clipboard.
-    suspend fun pairWithApprove() {
-        if (pairing) return
-        pairing = true
-        try { pairWithApproveInner() } finally { pairing = false }
-    }
     suspend fun pairWithApproveInner() {
         ui = ui.copy(phase = "PAIRING", detail = "Requesting pairing — HOME LAN first, then TAILNET…", mismatch = false)
         var lastErr = "verde unreachable"
@@ -236,6 +231,12 @@ fun Portal(pairToken: MutableState<String?>) {
             } catch (e: Exception) { lastErr = "${Endpoints.label(base)}: ${e.message}" }
         }
         ui = ui.copy(phase = "PAIRING FAILED", detail = "Pair failed — $lastErr. Check verde node is up, then tap Pair to retry.")
+    }
+
+    suspend fun pairWithApprove() {
+        if (pairing) return
+        pairing = true
+        try { pairWithApproveInner() } finally { pairing = false }
     }
 
     suspend fun connect(tokenOverride: String? = null) {
