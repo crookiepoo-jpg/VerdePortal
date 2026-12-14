@@ -41,33 +41,118 @@ def save_paired(d):
     try: os.chmod(PAIRED_FILE,0o600)
     except OSError: pass
 nonces={}
-# --- v1.2 single APPROVE button pairing ---
-pending_pair=None; pair_fails={}
+# --- v1.3 approval overhaul: persisted pending, static no-flicker page, ADB/CLI fallback ---
+PENDING_FILE=os.path.join(BASE,"pending_pair.json")
+APPROVE_FLAG=os.path.join(BASE,"APPROVE_NOW"); DENY_FLAG=os.path.join(BASE,"DENY_NOW")
+PAIR_TTL=int(os.environ.get("NODE_PAIR_TTL","300"))
+pair_lock=threading.Lock(); pair_fails={}
+def _pair_save(pp):
+    try:
+        os.makedirs(BASE,exist_ok=True)
+        if pp is None:
+            try: os.remove(PENDING_FILE)
+            except OSError: pass
+            return
+        tmp=PENDING_FILE+".tmp"; json.dump(pp,open(tmp,"w"),indent=1); os.replace(tmp,PENDING_FILE)
+        try: os.chmod(PENDING_FILE,0o600)
+        except OSError: pass
+    except OSError: pass
+def _pair_load():
+    try:
+        pp=json.load(open(PENDING_FILE))
+        return pp if isinstance(pp,dict) and pp.get("request_id") else None
+    except Exception: return None
+pending_pair=_pair_load()  # survives node restart / watchdog bounce
 def pair_cleanup():
+    """Expire stale pending. Caller holds pair_lock (or accepts benign race at startup)."""
     global pending_pair
     if pending_pair and pending_pair.get("status")=="pending" and pending_pair.get("expires",0)<time.time():
-        pending_pair["status"]="expired"; log_event("pair_expired",pending_pair.get("device_id","")[:8])
+        pending_pair["status"]="expired"; _pair_save(pending_pair)
+        log_event("pair_expired",pending_pair.get("device_id","")[:8])
     return pending_pair
 def pair_fp(mod): return hashlib.sha256(mod.encode()).hexdigest()[:12]
-def approve_page():
-    import html as _h
+def _pair_finish(action,via):
+    """Approve/deny current pending. Caller holds pair_lock. Returns (code,dict)."""
+    global pending_pair
     pp=pair_cleanup()
     if not pp or pp.get("status")!="pending":
-        body="<h1>VERDE PAIRING</h1><p class=wait>No pending request.</p><p>Open Verde Portal on the Samsung and tap Pair.<br>APPROVE button appears here automatically.</p>"
-        return "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1,viewport-fit=cover'><title>Verde Approve</title><style>*{box-sizing:border-box}html,body{margin:0;padding:0;overflow-x:hidden;background:#050807}body{color:#d8ffe9;font-family:system-ui;display:grid;place-items:center;min-height:100dvh;text-align:center;padding:20px;border:0;outline:0}h1{letter-spacing:3px}.wait{font-size:28px;color:#ffb84d}</style></head><body><div>"+body+"</div><script>setInterval(function(){fetch('/approve/status').then(function(r){return r.json()}).then(function(j){if(j.pending)location.reload()}).catch(function(){})},2500)</script></body></html>"
-    left=max(0,int(pp["expires"]-time.time()))
-    return f"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1,viewport-fit=cover'><title>Verde Approve</title>
-<style>*{{box-sizing:border-box}}html,body{{margin:0;padding:0;overflow-x:hidden;background:#050807}}body{{color:#d8ffe9;font-family:system-ui;padding:22px;text-align:center;border:0;outline:0;min-height:100dvh}}h1{{letter-spacing:3px}}
-.card{{background:#0b1512;border:2px solid #2a7a5c;border-radius:18px;padding:22px;max-width:560px;margin:18px auto;font-size:19px;line-height:1.55}}
-.mono{{font-family:monospace;word-break:break-all;color:#7fd8b2}}button{{width:min(100%,560px);border:0;border-radius:18px;padding:34px 18px;font-size:38px;font-weight:900;letter-spacing:3px;margin:10px auto;display:block}}
-.approve{{background:#18c964;color:#02120a}}.deny{{background:#2a0b0b;color:#ff8a8a;border:2px solid #ff5a5a;font-size:22px;padding:18px}}</style></head><body>
-<h1>PAIR THIS DEVICE?</h1><div class=card><b>{_h.escape(pp['name'])}</b><br>From Samsung allowlist IP <span class=mono>{_h.escape(pp['ip'])}</span><br>
-Device <span class=mono>{_h.escape(pp['device_id'][:8])}</span> · Key fingerprint <span class=mono>{pair_fp(pp['pubkey_mod'])}</span><br>Expires in <span id=left>{left}</span>s · Only approve if you just tapped Pair on your Samsung.</div>
-<form method=POST action=/pair/approve><input type=hidden name=request_id value="{pp['request_id']}"><input type=hidden name=approve_token value="{pp['approve_token']}"><button class=approve>✓ APPROVE</button></form>
-<form method=POST action=/pair/deny><input type=hidden name=request_id value="{pp['request_id']}"><input type=hidden name=approve_token value="{pp['approve_token']}"><button class=deny>DENY</button></form>
-<script>var l={left};setInterval(function(){{l--;var e=document.getElementById('left');if(e)e.textContent=Math.max(0,l);if(l<=0)location.reload()}},1000)</script></body></html>"""
+        return 409,{"ok":False,"error":"no pending request","status":(pp or {}).get("status","none")}
+    if action=="deny":
+        pp["status"]="denied"; pp["via"]=via; pending_pair=pp; _pair_save(pp)
+        log_event("pair_denied",pp["device_id"][:8]+" via "+via)
+        intrusion("pair_denied","high",pp["ip"],"Pairing DENIED via "+via+" for device "+pp["device_id"][:8])
+        return 200,{"ok":True,"status":"denied","via":via}
+    paired=load_paired()
+    paired[pp["device_id"]]={"name":pp["name"],"pubkey_mod":pp["pubkey_mod"],"pubkey_exp":pp["pubkey_exp"],"paired_at":int(time.time()),"revoked":False}
+    save_paired(paired)
+    pp["status"]="approved"; pp["via"]=via; pending_pair=pp; _pair_save(pp)
+    learn_ip(pp["ip"],pp["device_id"])
+    log_event("pair_approved",pp["device_id"][:8]+" via "+via)
+    alert("Verde pairing approved","Samsung "+pp["device_id"][:8]+" paired via "+via+"; app auto-login handshake next")
+    return 200,{"ok":True,"status":"approved","via":via,"device_id":pp["device_id"]}
+def pair_flag_loop():
+    """Verde-local CLI fallback: touch ~/oldphone-node/APPROVE_NOW (or DENY_NOW)."""
+    while True:
+        try:
+            for flag,action in ((APPROVE_FLAG,"approve"),(DENY_FLAG,"deny")):
+                if os.path.exists(flag):
+                    try: os.remove(flag)
+                    except OSError: pass
+                    with pair_lock:
+                        code,res=_pair_finish(action,"verde-cli-flag")
+                    log_event("pair_flag",action+" -> "+str(code)+" "+str(res.get("status")))
+        except Exception as e:
+            log_event("pair_flag_error",str(e))
+        time.sleep(1)
+def approve_page():
+    # ONE static page, never reloads: JS polls /approve/state and updates DOM in place.
+    return """<!doctype html><html><head><meta charset=utf-8>
+<meta name=viewport content='width=device-width,initial-scale=1,viewport-fit=cover'><title>Verde Approve</title>
+<style>*{box-sizing:border-box}html,body{margin:0;padding:0;overflow-x:hidden;background:#050807}
+body{color:#d8ffe9;font-family:system-ui;padding:22px;text-align:center;min-height:100dvh}
+h1{letter-spacing:3px}.wait{font-size:30px;color:#ffb84d;font-weight:800}
+.card{background:#0b1512;border:2px solid #2a7a5c;border-radius:18px;padding:22px;max-width:560px;margin:18px auto;font-size:19px;line-height:1.55}
+.mono{font-family:monospace;word-break:break-all;color:#7fd8b2}
+button{width:min(100%,560px);border:0;border-radius:18px;padding:34px 18px;font-size:38px;font-weight:900;letter-spacing:3px;margin:10px auto;display:block}
+.approve{background:#18c964;color:#02120a}.deny{background:#2a0b0b;color:#ff8a8a;border:2px solid #ff5a5a;font-size:22px;padding:18px}
+button:disabled{opacity:.45}.hide{display:none}</style></head><body>
+<h1>VERDE PAIRING</h1>
+<div id=waiting><p class=wait>No pending request.</p>
+<p>On the Samsung: open Verde Portal, tap <b>PAIR</b>.<br>The APPROVE button appears here automatically.<br><span class=mono id=poll>watching…</span></p></div>
+<div id=pending class=hide><h1>PAIR THIS DEVICE?</h1><div class=card>
+<b id=pname></b><br>From Samsung allowlist IP <span class=mono id=pip></span><br>
+Device <span class=mono id=pdev></span> · Key fingerprint <span class=mono id=pfp></span><br>
+Expires in <span id=left></span>s · Only approve if you just tapped Pair on your Samsung.</div>
+<button class=approve id=btnA>✓ APPROVE</button>
+<button class=deny id=btnD>DENY</button></div>
+<div id=done class=hide><h1 id=donemsg></h1><p>Samsung auto-logging in…</p></div>
+<script>
+var cur=null,busy=false;
+function show(id){['waiting','pending','done'].forEach(function(x){document.getElementById(x).className=(x==id?'':'hide')})}
+function act(kind){if(!cur||busy)return;busy=true;document.getElementById('btnA').disabled=true;document.getElementById('btnD').disabled=true;
+ fetch('/pair/'+kind,{method:'POST',headers:{'Content-Type':'application/json'},
+ body:JSON.stringify({request_id:cur.request_id,approve_token:cur.approve_token})})
+ .then(function(r){return r.json()}).then(function(j){
+   document.getElementById('donemsg').textContent=j.status=='approved'?'✓ APPROVED':(j.status=='denied'?'✕ DENIED':'⚠ '+(j.error||j.status||'failed'));
+   show('done');cur=null;busy=false;})
+ .catch(function(){busy=false;document.getElementById('btnA').disabled=false;document.getElementById('btnD').disabled=false;});}
+document.getElementById('btnA').onclick=function(){act('approve')};
+document.getElementById('btnD').onclick=function(){act('deny')};
+function poll(){fetch('/approve/state').then(function(r){return r.json()}).then(function(j){
+ document.getElementById('poll').textContent='watching · '+new Date().toLocaleTimeString();
+ if(j.pending){cur=j;
+   document.getElementById('pname').textContent=j.name||'Galaxy A42 Verde Portal';
+   document.getElementById('pip').textContent=j.ip||'';
+   document.getElementById('pdev').textContent=(j.device_id||'').slice(0,8);
+   document.getElementById('pfp').textContent=j.fingerprint||'';
+   document.getElementById('left').textContent=j.expires_in;
+   if(!busy)show('pending');
+ }else if(!busy&&document.getElementById('done').className!=''){cur=null;show('waiting');}
+}).catch(function(){document.getElementById('poll').textContent='node unreachable — retrying…'});}
+poll();setInterval(poll,1500);
+</script></body></html>"""
 def pair_done_page(msg):
-    return "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1,viewport-fit=cover'><meta http-equiv=refresh content=6;url=/approve><title>Verde Approve</title><style>*{box-sizing:border-box}html,body{margin:0;padding:0;overflow-x:hidden;background:#050807}body{color:#3dffa8;font-family:system-ui;display:grid;place-items:center;min-height:100dvh;text-align:center;border:0;outline:0}h1{font-size:44px}</style></head><body><h1>"+msg+"</h1></body></html>"
+    return "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Verde Approve</title><style>*{box-sizing:border-box}html,body{margin:0;padding:0;background:#050807}body{color:#3dffa8;font-family:system-ui;display:grid;place-items:center;min-height:100dvh;text-align:center}h1{font-size:44px}</style></head><body><h1>"+msg+"</h1></body></html>"
 
 def rsa_verify(mod_b64,exp_b64,sig_b64,msg):
     try:
@@ -430,7 +515,7 @@ class Handler(BaseHTTPRequestHandler):
         return False
     def do_POST(self):
         u = urlparse(self.path)
-        if u.path in ("/pair/request","/pair/approve","/pair/deny"):
+        if u.path in ("/pair/request","/pair/approve","/pair/deny","/pair/approve-adb"):
             global pending_pair
             ip=self.client_ip(); length=int(self.headers.get("Content-Length",0) or 0)
             raw=self.rfile.read(min(length,16384)).decode("utf-8","ignore")
@@ -441,60 +526,62 @@ class Handler(BaseHTTPRequestHandler):
                     intrusion("pair_request_unknown","critical",ip,"Pairing requested from non-Samsung device - DENIED")
                     return self.send_body(403,json.dumps({"error":"only the Samsung may request pairing"}))
                 now=time.time()
-                with lock:
+                with pair_lock:
                     fails=[t for t in pair_fails.get(ip,[]) if now-t<300]; pair_fails[ip]=fails
                 if len(fails)>=20:
                     intrusion("pair_request_rate_limited","high",ip,"Too many pairing requests from Samsung IP")
                     return self.send_body(429,json.dumps({"error":"too many pairing requests, wait 5 minutes"}))
                 dev=str(data.get("device_id","")); mod=str(data.get("pubkey_mod","")); exp=str(data.get("pubkey_exp",""))
                 if not dev or not mod or not exp:
+                    with pair_lock: pair_fails.setdefault(ip,[]).append(now)
                     return self.send_body(400,json.dumps({"error":"device_id and public key required"}))
                 paired=load_paired()
                 if paired.get(dev,{}).get("revoked"):
                     intrusion("pair_request_revoked","critical",ip,"Revoked device requested pairing "+dev[:8])
                     return self.send_body(403,json.dumps({"error":"device revoked on verde"}))
-                with lock:
+                with pair_lock:
                     pp=pair_cleanup()
                     if pp and pp.get("status")=="pending" and pp.get("device_id")!=dev:
                         return self.send_body(409,json.dumps({"error":"another pairing is pending on verde","expires_in":max(0,int(pp["expires"]-now))}))
                     if pp and pp.get("status")=="pending" and pp.get("device_id")==dev:
-                        return self.send_body(200,json.dumps({"ok":True,"status":"pending","request_id":pp["request_id"],"expires_in":max(0,int(pp["expires"]-now)),"approve_url":"/approve"}))
+                        # refresh expiry so a re-tap never leaves a dying request
+                        pp["expires"]=now+PAIR_TTL; pending_pair=pp; _pair_save(pp)
+                        return self.send_body(200,json.dumps({"ok":True,"status":"pending","request_id":pp["request_id"],"expires_in":PAIR_TTL,"approve_url":"/approve"}))
                     pending_pair={"request_id":secrets.token_urlsafe(16),"approve_token":secrets.token_urlsafe(24),
                         "device_id":dev,"name":str(data.get("name","Galaxy A42 Verde Portal"))[:64],
-                        "pubkey_mod":mod,"pubkey_exp":exp,"ip":ip,"requested_at":int(now),"expires":now+120,"status":"pending"}
-                    pp=dict(pending_pair)
+                        "pubkey_mod":mod,"pubkey_exp":exp,"ip":ip,"requested_at":int(now),"expires":now+PAIR_TTL,"status":"pending"}
+                    _pair_save(pending_pair); pp=dict(pending_pair)
                 log_event("pair_request",dev[:8]+" "+ip+" fp "+pair_fp(mod))
-                intrusion("pair_request","medium",ip,"Pairing requested by Samsung "+dev[:8]+" - tap APPROVE on verde only if you initiated it")
-                alert("Verde pairing request","Tap APPROVE on verde to pair Samsung "+dev[:8]+" (expires 2 min)")
-                # Auto-show approve screen on verde browser (best effort, own device)
+                intrusion("pair_request","medium",ip,"Pairing requested by Samsung "+dev[:8]+" - approve on verde or via Samsung ADB script only if you initiated it")
+                alert("Verde pairing request","Tap APPROVE on verde to pair Samsung "+dev[:8]+" (expires %d min)"%(PAIR_TTL//60))
                 if not MOCK:
                     try: subprocess.Popen(["am","start","-a","android.intent.action.VIEW","-d","http://127.0.0.1:%d/approve"%PORT],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                     except Exception: pass
-                return self.send_body(200,json.dumps({"ok":True,"status":"pending","request_id":pp["request_id"],"expires_in":120,"approve_url":"/approve"}))
-            # approve / deny: physical tap on verde (localhost/verde IP) or Samsung allowlist, + one-time token from page
+                return self.send_body(200,json.dumps({"ok":True,"status":"pending","request_id":pp["request_id"],"expires_in":PAIR_TTL,"approve_url":"/approve"}))
+            if u.path=="/pair/approve-adb":
+                # Fallback: Samsung master script (physical Samsung + verified ADB to verde +
+                # node token) approves after Cody taps PAIR. Web approve is not a single point of failure.
+                if not allowed_ip(ip) or ip in VERDE_IPS:
+                    intrusion("pair_approve_adb_unknown","critical",ip,"ADB-fallback approve from non-Samsung device - DENIED")
+                    return self.send_body(403,json.dumps({"error":"only the Samsung may approve"}))
+                if not (TOKEN and hmac.compare_digest(self.headers.get("X-Node-Token",""),TOKEN)):
+                    intrusion("pair_approve_adb_bad_token","critical",ip,"ADB-fallback approve without valid node token - DENIED")
+                    return self.send_body(401,json.dumps({"error":"node token required"}))
+                with pair_lock: code,res=_pair_finish("approve","samsung-adb-script")
+                return self.send_body(code,json.dumps(res))
+            # web approve / deny: verde itself or Samsung allowlist, + one-time token from page
             if not allowed_ip(ip):
                 intrusion("pair_approve_unknown","critical",ip,"Approve/deny attempted from non-Samsung device - DENIED")
-                return self.send_body(403,"Only verde / the Samsung may approve.","text/plain; charset=utf-8")
-            with lock:
+                return self.send_body(403,json.dumps({"ok":False,"error":"only verde / the Samsung may approve"}))
+            with pair_lock:
                 pp=pair_cleanup()
                 if not pp or pp.get("status")!="pending":
-                    return self.send_body(409,pair_done_page("NO PENDING REQUEST"),"text/html; charset=utf-8")
+                    return self.send_body(409,json.dumps({"ok":False,"error":"no pending request","status":(pp or {}).get("status","none")}))
                 if not hmac.compare_digest(str(data.get("request_id","")),pp["request_id"]) or not hmac.compare_digest(str(data.get("approve_token","")),pp["approve_token"]):
                     intrusion("pair_approve_bad_token","high",ip,"Approve/deny with wrong one-time token")
-                    return self.send_body(403,pair_done_page("DENIED — BAD TOKEN"),"text/html; charset=utf-8")
-                if u.path=="/pair/deny":
-                    pp["status"]="denied"; pending_pair=pp
-                    log_event("pair_denied",pp["device_id"][:8]+" by "+ip)
-                    intrusion("pair_denied","high",pp["ip"],"Pairing DENIED on verde for device "+pp["device_id"][:8])
-                    return self.send_body(200,pair_done_page("✕ DENIED"),"text/html; charset=utf-8")
-                paired=load_paired()
-                paired[pp["device_id"]]={"name":pp["name"],"pubkey_mod":pp["pubkey_mod"],"pubkey_exp":pp["pubkey_exp"],"paired_at":int(time.time()),"revoked":False}
-                save_paired(paired); pp["status"]="approved"; pending_pair=pp
-                dev=pp["device_id"]; req_ip=pp["ip"]
-            learn_ip(req_ip,dev)
-            log_event("pair_approved",dev[:8]+" approved from "+ip)
-            alert("Verde pairing approved","Samsung "+dev[:8]+" paired; app auto-login handshake next")
-            return self.send_body(200,pair_done_page("✓ APPROVED<br><small>Samsung auto-logging in…</small>"),"text/html; charset=utf-8")
+                    return self.send_body(403,json.dumps({"ok":False,"error":"bad approve token"}))
+                code,res=_pair_finish("deny" if u.path=="/pair/deny" else "approve","web:"+ip)
+            return self.send_body(code,json.dumps(res))
 
         if u.path.startswith("/security/"):
             length=int(self.headers.get("Content-Length",0) or 0)
@@ -621,11 +708,29 @@ class Handler(BaseHTTPRequestHandler):
                 for k in [k for k,v in nonces.items() if v<time.time()]: nonces.pop(k,None)
                 nonces[nonce]=time.time()+120
             return self.send_body(200,json.dumps({"server_id":server_id(),"fingerprint":fingerprint(),"nonce":nonce,"expires_in":120}))
-        if path == "/approve/status":
+        if path in ("/approve/status","/approve/state"):
             if not allowed_ip(self.client_ip()):
                 return self.send_body(403,json.dumps({"error":"only verde / the Samsung"}))
-            with lock: pp=pair_cleanup()
-            return self.send_body(200,json.dumps({"pending":bool(pp and pp.get("status")=="pending")}))
+            with pair_lock: pp=pair_cleanup(); pp=dict(pp) if pp else None
+            if pp and pp.get("status")=="pending":
+                return self.send_body(200,json.dumps({"pending":True,"request_id":pp["request_id"],
+                    "approve_token":pp["approve_token"],"device_id":pp["device_id"],"name":pp["name"],
+                    "ip":pp["ip"],"fingerprint":pair_fp(pp["pubkey_mod"]),
+                    "expires_in":max(0,int(pp["expires"]-time.time()))}))
+            return self.send_body(200,json.dumps({"pending":False,"status":(pp or {}).get("status","none")}))
+        if path == "/pair/pending":
+            # Samsung master script polls this (token auth) then auto-approves via /pair/approve-adb
+            if not allowed_ip(self.client_ip()) or self.client_ip() in VERDE_IPS:
+                intrusion("pair_pending_unknown","critical",self.client_ip(),"Pending-pair check from non-Samsung device")
+                return self.send_body(403,json.dumps({"error":"only the Samsung"}))
+            if not (TOKEN and hmac.compare_digest(self.headers.get("X-Node-Token",""),TOKEN)):
+                return self.send_body(401,json.dumps({"error":"node token required"}))
+            with pair_lock: pp=pair_cleanup(); pp=dict(pp) if pp else None
+            if pp and pp.get("status")=="pending":
+                return self.send_body(200,json.dumps({"pending":True,"device_id":pp["device_id"],
+                    "name":pp["name"],"ip":pp["ip"],"fingerprint":pair_fp(pp["pubkey_mod"]),
+                    "expires_in":max(0,int(pp["expires"]-time.time()))}))
+            return self.send_body(200,json.dumps({"pending":False,"status":(pp or {}).get("status","none")}))
         if path == "/approve":
             if not allowed_ip(self.client_ip()):
                 intrusion("approve_page_unknown","critical",self.client_ip(),"Approve screen opened from non-Samsung device - DENIED")
@@ -635,11 +740,11 @@ class Handler(BaseHTTPRequestHandler):
             if not allowed_ip(self.client_ip()):
                 intrusion("pair_status_unknown","high",self.client_ip(),"Pair status checked from non-Samsung device")
                 return self.send_body(403,json.dumps({"error":"only the Samsung"}))
-            with lock: pp=pair_cleanup()
+            with pair_lock: pp=pair_cleanup(); pp=dict(pp) if pp else None
             dev=q.get("device_id",[""])[0]; rid=q.get("request_id",[""])[0]
             if not pp or (dev and pp.get("device_id")!=dev) or (rid and pp.get("request_id")!=rid):
                 return self.send_body(200,json.dumps({"status":"none"}))
-            return self.send_body(200,json.dumps({"status":pp["status"],"request_id":pp["request_id"],
+            return self.send_body(200,json.dumps({"status":pp["status"],"request_id":pp["request_id"],"via":pp.get("via",""),
                 "expires_in":max(0,int(pp["expires"]-time.time())),"fingerprint":fingerprint(),"server_id":server_id()}))
         if path == "/health":
             return self.send_body(200, json.dumps({"ok": True, "port": PORT}))
@@ -721,6 +826,7 @@ def main():
         print("NODE_TOKEN empty - refusing to start (set ~/.node.env)"); return 2
     threading.Thread(target=scan_loop, daemon=True).start()
     threading.Thread(target=security_loop, daemon=True).start()
+    threading.Thread(target=pair_flag_loop, daemon=True).start()
     log_event("start", "port %d ip %s" % (PORT, lan_ip()))
     print("oldphone-node http://%s:%d/  (token required)" % (lan_ip(), PORT))
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

@@ -65,3 +65,13 @@ Only Cody's Samsung Galaxy A42 may contact verde/portal/TV via ADB or developer 
 
 ## v1.2 Single APPROVE pairing
 Open Verde Portal on the Samsung: it auto-discovers verde (tailnet first) and auto-requests pairing. Verde pops its approve screen (or open http://100.86.112.88:8788/approve from the Samsung / http://127.0.0.1:8788/approve on verde). One huge **APPROVE** button shows device name, key fingerprint and IP; expires in 2 minutes, one pending at a time, Deny below. Tap APPROVE and the app auto-completes the RSA handshake and logs in — no token, QR or clipboard. Only the allowlisted Samsung can request; only verde/Samsung with the page's one-time token can approve/deny; every request alerts + audits. If a token was ever shown in a screenshot/clipboard suggestion, rotate it after pairing (update ~/.node.env on verde + ~/.oldphone-node.env on Samsung, restart node; paired RSA login is unaffected).
+
+
+## Pairing v1.3 (approval overhaul)
+1. Samsung: open Verde Portal, tap **PAIR — APPROVE ON VERDE** (LAN first, 5-minute window, live countdown in app).
+2. Approve any ONE way — first wins:
+   - Tap **✓ APPROVE** on verde's approve screen (static page, no flicker/reload), or
+   - Run `bash ~/downloads/verde-complete.sh --no-rotate` on the Samsung: it detects the pending request and auto-approves via ADB fallback, or
+   - On verde Termux: `bash ~/oldphone-node/approve-now.sh`.
+3. App auto-completes RSA handshake + login. Pending state survives node restarts.
+Only the Samsung (allowlisted LAN/tailnet + paired RSA key) can request/approve; unknown attempts are denied + intrusion-alerted.

@@ -4,7 +4,7 @@
 # Does: verify zip/version -> 4-part ship if needed -> install APK -> push server to verde via ADB
 #       -> rotate exposed token (never printed) -> add Samsung tailnet IP to verde allowlist
 #       -> restart node -> verify health LAN+tailnet -> approve endpoint 200 from Samsung
-#       -> open app + approve screen -> ONE Pair tap (Samsung) + ONE Approve tap (verde)
+#       -> simulated pair test -> open app -> ONE Pair tap (Samsung) -> script AUTO-APPROVES via ADB fallback
 #       -> verify paired handshake/status/security -> intrusion denied test -> summary.
 # Idempotent: rerun any time. Fails loud naming the step. Token is never printed; clipboard cleared.
 # Options: --self-test (offline logic check) | --no-ship | --no-rotate | --skip-pair-wait
@@ -209,6 +209,7 @@ python3 -m py_compile "$HOME/.verde-apply.py" || die "verde helper does not comp
 [ -f "$REPO/node/node_server.py" ] || unzip -qo "$ZIP" -d "$REPO" || die "cannot extract server from zip"
 adb -s "$VERDE_LAN:5555" push "$REPO/node/node_server.py" /sdcard/Download/node_server.py >/dev/null || die "push node_server.py failed"
 adb -s "$VERDE_LAN:5555" push "$REPO/scripts/start-node.sh" /sdcard/Download/start-node.sh >/dev/null || die "push start-node.sh failed"
+adb -s "$VERDE_LAN:5555" push "$REPO/scripts/approve-now.sh" /sdcard/Download/approve-now.sh >/dev/null || die "push approve-now.sh failed"
 adb -s "$VERDE_LAN:5555" push "$HOME/.verde-new-token.tmp" /sdcard/Download/.verde-new-token.tmp >/dev/null || die "push token tmp failed"
 adb -s "$VERDE_LAN:5555" push "$HOME/.verde-apply.py" /sdcard/Download/.verde-apply.py >/dev/null || die "push helper failed"
 rm -f "$HOME/.verde-new-token.tmp" "$HOME/.verde-apply.py"
@@ -218,9 +219,9 @@ ok "server + helper pushed to verde (token in shared storage only until helper r
 vtype() { adb -s "$VERDE_LAN:5555" shell input text "$1"; adb -s "$VERDE_LAN:5555" shell input keyevent 66; sleep "${2:-1}"; }
 adb -s "$VERDE_LAN:5555" shell monkey -p com.termux -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; sleep 2
 adb -s "$VERDE_LAN:5555" shell input keycombination 113 31; sleep 1   # Ctrl-C any foreground node/menu
-vtype 'cp%s~/storage/downloads/node_server.py%s~/storage/downloads/start-node.sh%s~/oldphone-node/' 1
+vtype 'cp%s~/storage/downloads/node_server.py%s~/storage/downloads/start-node.sh%s~/storage/downloads/approve-now.sh%s~/oldphone-node/' 1
 vtype "python3%s~/storage/downloads/.verde-apply.py%s$SAMSUNG_LAN%s$SAMSUNG_TAIL" 2
-vtype 'tmux%skill-session%s-t%soldnode;%spkill%s-f%snode_server.py' 2
+vtype 'tmux%skill-session%s-t%soldnode;%spkill%s-f%s[s]tart-node.sh;%spkill%s-f%s[n]ode_server.py' 2
 vtype 'tmux%snew%s-d%s-s%soldnode%sbash%s~/oldphone-node/start-node.sh' 5
 ok "verde node restarted in tmux with new token + Samsung allowlist ($SAMSUNG_LAN + $SAMSUNG_TAIL)"
 
@@ -248,6 +249,56 @@ ok "approve endpoint 200 from Samsung tailnet - allowlist fixed"
 LC=$(code "http://$VERDE_LAN:$PORT/approve")
 [ "$LC" = 200 ] && ok "approve endpoint 200 from Samsung LAN" || warn "approve via LAN = $LC (tailnet OK, pairing can proceed)"
 
+
+# ---------- 6b. Simulated pending -> ADB approve -> handshake (proves approval path) ----------
+step "6b/10 Simulated pair test (pending -> ADB auto-approve -> handshake -> revoke)"
+if command -v openssl >/dev/null 2>&1; then
+  SIMOUT=$(NODE_TOKEN="$NODE_TOKEN" VERDE_LAN="$VERDE_LAN" PORT="$PORT" python3 - <<'PYEOF'
+import base64, json, os, subprocess, tempfile, urllib.request, uuid
+tok=os.environ["NODE_TOKEN"]; base="http://%s:%s"%(os.environ["VERDE_LAN"],os.environ["PORT"])
+def req(method,path,body=None,headers=None):
+    r=urllib.request.Request(base+path,method=method,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers=dict({"Content-Type":"application/json"},**(headers or {})))
+    try:
+        with urllib.request.urlopen(r,timeout=6) as resp: return resp.status,json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try: return e.code,json.loads(e.read() or b"{}")
+        except Exception: return e.code,{}
+with tempfile.TemporaryDirectory() as td:
+    key=os.path.join(td,"k.pem")
+    subprocess.run(["openssl","genrsa","-out",key,"2048"],capture_output=True,timeout=30,check=True)
+    mod_hex=subprocess.run(["openssl","rsa","-in",key,"-modulus","-noout"],capture_output=True,text=True,timeout=10,check=True).stdout.strip().split("=",1)[1]
+    mod=base64.b64encode(bytes.fromhex(mod_hex)).decode()
+    exp=base64.b64encode((65537).to_bytes(3,"big")).decode()
+    dev="simtest-"+str(uuid.uuid4())
+    code,res=req("POST","/pair/request",{"device_id":dev,"name":"SIMULATED PAIR TEST (auto-revoked)","pubkey_mod":mod,"pubkey_exp":exp})
+    if code==409: print("SKIP another pairing already pending"); raise SystemExit(0)
+    assert code==200 and res.get("status")=="pending",("request",code,res)
+    code,res=req("GET","/pair/pending",headers={"X-Node-Token":tok})
+    assert code==200 and res.get("pending"),("pending",code,res)
+    code,res=req("POST","/pair/approve-adb",{},headers={"X-Node-Token":tok})
+    assert code==200 and res.get("status")=="approved",("approve-adb",code,res)
+    code,ch=req("GET","/handshake/challenge?device_id="+dev)
+    assert code==200,("challenge",code,ch)
+    msg=("%s.%s.%s"%(ch["nonce"],dev,ch["server_id"])).encode()
+    sig=subprocess.run(["openssl","dgst","-sha256","-sign",key],input=msg,capture_output=True,timeout=10,check=True).stdout
+    code,res=req("POST","/handshake",{"device_id":dev,"name":"sim","pubkey_mod":mod,"pubkey_exp":exp,
+        "nonce":ch["nonce"],"signature":base64.b64encode(sig).decode()})
+    assert code==200 and res.get("paired"),("handshake",code,res)
+    code,res=req("POST","/handshake/revoke",{"device_id":dev},headers={"X-Node-Token":tok})
+    assert code==200,("revoke",code,res)
+print("SIM_PAIR_OK")
+PYEOF
+) && case "$SIMOUT" in
+    *SIM_PAIR_OK*) ok "simulated pending -> ADB approve -> handshake -> revoke ALL PASS (approval path proven)";;
+    *SKIP*) warn "simulated pair test skipped: $SIMOUT";;
+    *) warn "simulated pair test output: $SIMOUT";;
+  esac || warn "simulated pair test failed (real Pair tap + verde APPROVE still available)"
+else
+  warn "openssl missing (pkg install openssl) - simulated pair test skipped"
+fi
+
 # ---------- 7. Already paired? ----------
 step "7/10 Pairing state"
 auth_get() { curl -s -m 5 -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_TAIL:$PORT$1" 2>/dev/null; }
@@ -259,24 +310,42 @@ if [ "$PC" -ge 1 ] 2>/dev/null; then ok "already paired ($PC device) - signature
 
 # ---------- 8. Open app + approve screen, guide the two taps ----------
 if [ "$ALREADY" = 0 ]; then
-  step "8/10 Pair: ONE tap on Samsung, ONE tap on verde"
+  step "8/10 Pair: ONE tap on Samsung, script auto-approves via ADB"
   adb -s "$VERDE_LAN:5555" shell am start -a android.intent.action.VIEW -d "http://127.0.0.1:$PORT/approve" >/dev/null 2>&1 || true
-  ok "approve screen opened on verde"
+  ok "approve screen opened on verde (backup path - script auto-approve is primary now)"
   command -v termux-open-url >/dev/null 2>&1 && termux-open-url "verdeportal://pair" >/dev/null 2>&1 || true
   echo "  1) Open Verde Portal on THIS Samsung (if it did not open itself)."
   echo "  2) Tap the big PAIR - APPROVE ON VERDE button. (Ignore the token field - no token needed.)"
-  echo "  3) On verde, tap the one huge APPROVE button within 2 minutes."
+  echo "  3) This script detects the pending request and AUTO-APPROVES it (Samsung + ADB proof)."
+  echo "     Verde APPROVE tap also works - whichever happens first. Request window: 5 minutes."
   if [ "$WAIT_PAIR" = 1 ]; then
-    echo "  Waiting for pairing to complete (up to 3 minutes, Ctrl-C to stop waiting)..."
-    for i in $(seq 1 36); do
+    echo "  Waiting for PAIR tap + auto-approve (up to 5 minutes, Ctrl-C to stop waiting)..."
+    APPROVED=0
+    for i in $(seq 1 60); do
+      PEND=$(curl -s -m 4 -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_LAN:$PORT/pair/pending" 2>/dev/null)
+      case "$PEND" in
+        *'"pending": true'*|*'"pending":true'*)
+          echo "  Pending request detected: $(printf %s "$PEND" | head -c 160)"
+          AOUT=$(curl -s -m 4 -X POST -H "X-Node-Token: $NODE_TOKEN" -H 'Content-Type: application/json' -d '{}' "http://$VERDE_LAN:$PORT/pair/approve-adb" 2>/dev/null)
+          case "$AOUT" in
+            *'"approved"'*) ok "AUTO-APPROVED via Samsung ADB fallback: $AOUT"; APPROVED=1; break;;
+            *) warn "auto-approve response: $AOUT (verde APPROVE tap still works)";;
+          esac;;
+      esac
+      PC=$(paired_count); PC=${PC:-0}
+      [ "$PC" -ge 1 ] 2>/dev/null && { APPROVED=1; break; }
+      sleep 5
+    done
+    # app needs a moment to handshake after approval
+    for i in $(seq 1 12); do
       PC=$(paired_count); PC=${PC:-0}
       [ "$PC" -ge 1 ] 2>/dev/null && break
       sleep 5
     done
-    [ "${PC:-0}" -ge 1 ] 2>/dev/null || die "pairing did not complete in 3 minutes. Tap Pair again (request expires in 2 min), tap APPROVE on verde, rerun - or check verde approve screen is showing your Samsung."
+    [ "${PC:-0}" -ge 1 ] 2>/dev/null || die "pairing did not complete. Tap Pair in the app (5-min window), then either tap APPROVE on verde or rerun this script to auto-approve. Verde-local fallback: bash ~/oldphone-node/approve-now.sh"
     ok "PAIRED - app auto-completes RSA handshake + login"
   else
-    pause "Do the Pair tap + verde APPROVE tap now."
+    pause "Do the Pair tap now (verde APPROVE tap, or rerun without --skip-pair-wait for ADB auto-approve)."
   fi
 else
   step "8/10 Pair (skipped - already paired)"

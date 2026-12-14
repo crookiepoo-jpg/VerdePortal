@@ -162,7 +162,7 @@ fun Portal(pairToken: MutableState<String?>) {
     val scope = rememberCoroutineScope()
 
     suspend fun handshake(base: String, token: String?): Pair<String, JSONObject> {
-        val ch = http("GET", "$base/handshake/challenge?device_id=${store.deviceId}")
+        val ch = http("GET", "$base/handshake/challenge?device_id=${store.deviceId}", timeout = 4000)
         if (ch.code != 200) throw Exception("challenge ${ch.code}")
         val cj = JSONObject(ch.body); val nonce = cj.getString("nonce"); val serverId = cj.getString("server_id")
         val pub = store.rsaPublic()
@@ -172,7 +172,7 @@ fun Portal(pairToken: MutableState<String?>) {
             .put("pubkey_mod", mod).put("pubkey_exp", exp).put("nonce", nonce)
             .put("signature", store.sign("$nonce.${store.deviceId}.$serverId"))
         if (token != null) body.put("proof", hmacHex(token, "$nonce.${store.deviceId}.$mod"))
-        val r = http("POST", "$base/handshake", json = body.toString())
+        val r = http("POST", "$base/handshake", json = body.toString(), timeout = 5000)
         if (r.code != 200) throw Exception(JSONObject(r.body).optString("error", "handshake ${r.code}"))
         val ck = r.cookie ?: throw Exception("no session issued")
         return ck to JSONObject(r.body)
@@ -192,42 +192,66 @@ fun Portal(pairToken: MutableState<String?>) {
         return true
     }
 
-    // v1.2: tap Pair -> verde shows ONE huge APPROVE button -> auto handshake/login. No token/QR/clipboard.
+    // v1.3 approval overhaul: LAN first, explicit timeouts, backoff poll, visible countdown,
+    // handshake retry. Approval can come from verde APPROVE tap OR Samsung ADB master script.
     suspend fun pairWithApproveInner() {
         ui = ui.copy(phase = "PAIRING", detail = "Requesting pairing — HOME LAN first, then TAILNET…", mismatch = false)
         var lastErr = "verde unreachable"
         for (base in Endpoints.ALL) {
             try {
                 ui = ui.copy(phase = "PAIRING", base = base, detail = "Trying ${Endpoints.label(base)} ($base)…")
-                val health = http("GET", "$base/health", timeout = 3500)
+                val health = http("GET", "$base/health", timeout = 3000)
                 if (health.code != 200) { lastErr = "${Endpoints.label(base)} health HTTP ${health.code}"; continue }
                 ui = ui.copy(phase = "PAIRING", base = base, detail = "Verde found on ${Endpoints.label(base)} — sending pair request…")
                 val pub = store.rsaPublic()
                 val mod = Base64.encodeToString(pub.modulus.toByteArray(), Base64.NO_WRAP)
                 val exp = Base64.encodeToString(pub.publicExponent.toByteArray(), Base64.NO_WRAP)
-                val req = http("POST", "$base/pair/request", json = JSONObject()
+                val req = http("POST", "$base/pair/request", timeout = 5000, json = JSONObject()
                     .put("device_id", store.deviceId).put("name", "Galaxy A42 Verde Portal")
                     .put("pubkey_mod", mod).put("pubkey_exp", exp).toString())
                 if (req.code != 200) throw Exception("HTTP ${req.code}: " + runCatching { JSONObject(req.body).optString("error") }.getOrDefault(req.body.take(120)))
                 val rid = JSONObject(req.body).optString("request_id")
-                ui = ui.copy(phase = "WAITING APPROVAL", base = base,
-                    detail = "Request sent via ${Endpoints.label(base)}. 👉 Tap the big APPROVE button on verde now. Expires in 2 minutes. Auto-login follows.")
-                val deadline = System.currentTimeMillis() + 125_000
+                val ttl = JSONObject(req.body).optInt("expires_in", 300)
+                val deadline = System.currentTimeMillis() + (ttl + 15) * 1000L
+                var pollMs = 1000L; var noneCount = 0; var netFails = 0
                 while (System.currentTimeMillis() < deadline) {
-                    delay(2000)
-                    val st = http("GET", "$base/pair/status?device_id=${store.deviceId}&request_id=$rid", timeout = 4000)
-                    if (st.code != 200) { ui = ui.copy(detail = "Waiting approval… status check HTTP ${st.code} via ${Endpoints.label(base)} (retrying)"); continue }
+                    val left = ((deadline - System.currentTimeMillis()) / 1000).coerceAtLeast(0)
+                    ui = ui.copy(phase = "WAITING APPROVAL", base = base,
+                        detail = "Request LIVE via ${Endpoints.label(base)} — tap ✓ APPROVE on verde, or run verde-complete.sh on this Samsung to auto-approve. ${left}s left.")
+                    delay(pollMs); pollMs = minOf(pollMs * 3 / 2 + 250, 4000L)
+                    val st = try { http("GET", "$base/pair/status?device_id=${store.deviceId}&request_id=$rid", timeout = 4000) }
+                        catch (e: Exception) {
+                            netFails++
+                            if (netFails >= 8) throw Exception("lost verde during approval (${e.message})")
+                            ui = ui.copy(detail = "Waiting approval… verde unreachable, retry $netFails/8 (${left}s left)")
+                            continue
+                        }
+                    netFails = 0
+                    if (st.code != 200) { ui = ui.copy(detail = "Waiting approval… status HTTP ${st.code} via ${Endpoints.label(base)} (retrying, ${left}s left)"); continue }
                     when (JSONObject(st.body).optString("status")) {
                         "approved" -> {
-                            ui = ui.copy(phase = "APPROVED", detail = "Approved on verde — auto handshake/login…")
-                            val (ck, hs) = handshake(base, null)
-                            if (finishLive(base, ck, hs)) return else return
+                            ui = ui.copy(phase = "APPROVED", detail = "Approved — auto handshake/login…")
+                            var hsErr = ""
+                            for (attempt in 1..3) {
+                                try {
+                                    val (ck, hs) = handshake(base, null)
+                                    if (finishLive(base, ck, hs)) return else return
+                                } catch (e: Exception) { hsErr = e.message ?: "handshake failed"; delay(1500L * attempt) }
+                            }
+                            ui = ui.copy(phase = "PAIRING FAILED", detail = "Approved on verde but handshake failed 3x: $hsErr. Tap Pair to retry.")
+                            return
                         }
                         "denied" -> { ui = ui.copy(phase = "PAIRING DENIED", detail = "Denied on verde. Tap Pair to try again."); return }
-                        "expired", "none" -> { ui = ui.copy(phase = "PAIRING EXPIRED", detail = "Approval window expired. Tap Pair again."); return }
+                        "expired" -> { ui = ui.copy(phase = "PAIRING EXPIRED", detail = "Approval window expired. Tap Pair again."); return }
+                        "none" -> {
+                            noneCount++
+                            if (noneCount >= 5) { ui = ui.copy(phase = "PAIRING FAILED", detail = "Verde lost the request (server restarted?). Tap Pair again — pending now survives restart in v1.3."); return }
+                            ui = ui.copy(detail = "Waiting approval… verde reports no request yet ($noneCount/5, ${left}s left)")
+                        }
+                        else -> noneCount = 0
                     }
                 }
-                ui = ui.copy(phase = "PAIRING EXPIRED", detail = "No approval in 2 minutes. Tap Pair again."); return
+                ui = ui.copy(phase = "PAIRING EXPIRED", detail = "No approval in ${ttl / 60} minutes. Tap Pair again."); return
             } catch (e: Exception) { lastErr = "${Endpoints.label(base)}: ${e.message}" }
         }
         ui = ui.copy(phase = "PAIRING FAILED", detail = "Pair failed — $lastErr. Check verde node is up, then tap Pair to retry.")
@@ -321,7 +345,7 @@ fun Portal(pairToken: MutableState<String?>) {
             if (!ui.paired || ui.phase == "PAIRING REQUIRED" || ui.mismatch) {
                 Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Panel).border(1.dp, Line, RoundedCornerShape(16.dp)).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("PAIR THIS PHONE — ONE APPROVE TAP", fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-                    Text("Tap Pair below, then tap the single huge APPROVE button on verde. This phone auto-completes the handshake and logs in — no token typing, clipboard or QR. Request expires in 2 minutes; only this Samsung can request or approve.", color = Dim, fontSize = 13.sp)
+                    Text("Tap Pair below, then tap the single huge APPROVE button on verde. This phone auto-completes the handshake and logs in — no token typing, clipboard or QR. Request expires in 5 minutes; only this Samsung can request or approve. If the verde screen misbehaves, verde-complete.sh on this Samsung auto-approves via ADB.", color = Dim, fontSize = 13.sp)
                     Button(onClick = { scope.launch { pairWithApprove() } }, enabled = !pairing, modifier = Modifier.fillMaxWidth().height(64.dp)) {
                         Text(when { ui.phase == "WAITING APPROVAL" -> "WAITING — TAP APPROVE ON VERDE"; pairing -> "PAIRING…"; ui.phase == "PAIRING FAILED" -> "↻ RETRY PAIR — APPROVE ON VERDE"; else -> "▶ PAIR — APPROVE ON VERDE" }, fontSize = 17.sp, fontWeight = FontWeight.Bold)
                     }

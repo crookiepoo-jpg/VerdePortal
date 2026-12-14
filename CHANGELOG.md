@@ -20,3 +20,13 @@
 - Server: Samsung LAN 192.168.4.28 + tailnet 100.68.211.98 seeded into allowlist and merged into saved security.json on every load (preserved across restart/install); successful pair requests no longer count toward rate limit (repeated taps locked pairing out).
 - Approve screen border glitch fixed: global box-sizing, margin/overflow-x reset, 100dvh, no outer border; waiting page polls /approve/status and reloads only when a request arrives (no 3s full-refresh flicker); pending page counts down in place.
 - Install/master scripts pkill old node_server.py before tmux restart so stale server cannot keep serving 401s.
+
+## v1.3.0 — Approval overhaul (no more hanging approval)
+- Pending pairing persisted to disk (pending_pair.json, 600): survives node restart/watchdog bounce mid-approval.
+- Approve page rebuilt static: never reloads, JS polls /approve/state and updates DOM in place — no flicker, pending request + huge APPROVE clearly shown, result inline.
+- Approval window 2 -> 5 minutes; re-tapping Pair refreshes expiry; repeated taps never lock out.
+- ADB fallback: verde-complete.sh detects pending request (token-auth /pair/pending) after the Samsung PAIR tap and auto-approves (/pair/approve-adb, Samsung allowlist + node token). Web approve no longer a single point of failure.
+- Verde-local CLI fallback: scripts/approve-now.sh (APPROVE_NOW/DENY_NOW flag, consumed in ~1s).
+- App: LAN-first, explicit timeouts everywhere, backoff status poll with visible countdown, handshake retry x3, clear errors — no silent hang.
+- Master script: simulated pending -> ADB approve -> handshake -> revoke test proves approval path before real pairing; old node/watchdog killed reliably on restart.
+- Samsung-only allowlist (LAN 192.168.4.28 + tailnet 100.68.211.98), intrusion alerts/audit, lockdown unchanged.
