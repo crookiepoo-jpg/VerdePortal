@@ -1,6 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# Push handshake server to verde, restart node, pair Verde Portal app automatically.
-# Token is read locally from ~/.oldphone-node.env, never printed, never in the zip.
+# Push approve-pairing server to verde, restart node, open single APPROVE screen.
+# No token/QR/clipboard pairing in v1.2: Samsung requests, verde APPROVE tap, auto handshake.
 set -u
 LAN=192.168.4.26; TAIL=100.86.112.88; PORT=8788
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
@@ -21,17 +21,8 @@ adb -s $LAN:5555 shell input keyevent 66; sleep 4
 echo "LAN:     $(curl -s -m 4 http://$LAN:$PORT/health)"
 echo "Tailnet: $(curl -s -m 4 http://$TAIL:$PORT/health)"
 echo "Handshake: $(curl -s -m 4 http://$TAIL:$PORT/handshake/challenge | head -c 120)"
-# Pairing QR + deep link generated locally from env (contains token: keep private, delete after pairing)
-LINK="verdeportal://pair?token=$NODE_TOKEN"
-if command -v qrencode >/dev/null; then
-  qrencode -o "$HOME/downloads/verde-pairing-qr.png" "$LINK"; chmod 600 "$HOME/downloads/verde-pairing-qr.png"
-  echo "Pairing QR: ~/downloads/verde-pairing-qr.png (scan with camera, then delete it)"
-elif python3 -c 'import segno' 2>/dev/null; then
-  LINK="$LINK" python3 -c 'import os,segno; segno.make(os.environ["LINK"]).save(os.path.expanduser("~/downloads/verde-pairing-qr.png"),scale=8)'
-  chmod 600 "$HOME/downloads/verde-pairing-qr.png"; echo "Pairing QR: ~/downloads/verde-pairing-qr.png (scan, then delete)"
-else
-  echo "No QR tool (pkg install qrencode). Opening app pairing link directly instead."
-fi
-# Auto-open app with pairing link on this phone (token stays on-device)
-command -v termux-open-url >/dev/null && termux-open-url "$LINK" || am start -a android.intent.action.VIEW -d "$LINK" >/dev/null 2>&1 || true
-echo "Verde Portal should open and auto-pair + auto-login. After that: RSA handshake, no token sent."
+# v1.2 single APPROVE button: open approve screen on verde, app auto-requests on launch
+adb -s $LAN:5555 shell am start -a android.intent.action.VIEW -d "http://127.0.0.1:$PORT/approve" >/dev/null 2>&1 || true
+echo "Approve screen opened on verde: http://127.0.0.1:$PORT/approve (also http://$TAIL:$PORT/approve from Samsung)"
+echo "Open Verde Portal on Samsung -> it auto-requests pairing -> tap the one huge APPROVE button on verde -> auto-login. No token/QR/clipboard."
+echo "Unauth security check (expect 401): $(curl -s -m 4 -o /dev/null -w '%{http_code}' http://$TAIL:$PORT/security/events)"

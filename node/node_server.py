@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Old-phone home node: camera snapshots + Wi-Fi signals, LAN only, token auth.
 Own device / own home monitoring. Termux stdlib only."""
-import base64, hashlib, hmac, json, os, secrets, socket, subprocess, threading, time, urllib.request
+import base64, hashlib, hmac, re, json, os, secrets, socket, subprocess, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
@@ -11,12 +11,12 @@ EVENTS = os.path.join(BASE, "events.log")
 SNAP = os.path.join(BASE, "snapshot.jpg")
 PORT = int(os.environ.get("NODE_PORT", "8788"))
 TOKEN = os.environ.get("NODE_TOKEN", "")
-ALERT_URL = os.environ.get("ALERT_URL", "")  # e.g. http://192.168.4.28:8787/tv-event
+ALERT_URL = os.environ.get("ALERT_URL", "http://192.168.4.28:8787/tv-event")  # main Samsung receiver
 MOCK = os.environ.get("NODE_MOCK", "") == "1"
 MOTION = os.environ.get("NODE_MOTION", "1") == "1"
 SCAN_EVERY = int(os.environ.get("NODE_SCAN_EVERY", "60"))
 lock = threading.Lock()
-sessions = {}          # sid -> expiry epoch
+sessions = {}          # sid -> {"exp":epoch,"device":device_id|"token"}
 login_fails = {}       # ip -> [timestamps]
 SESSION_TTL = int(os.environ.get("NODE_SESSION_TTL", str(8*3600)))
 # --- Verde Portal mutual handshake ---
@@ -41,6 +41,34 @@ def save_paired(d):
     try: os.chmod(PAIRED_FILE,0o600)
     except OSError: pass
 nonces={}
+# --- v1.2 single APPROVE button pairing ---
+pending_pair=None; pair_fails={}
+def pair_cleanup():
+    global pending_pair
+    if pending_pair and pending_pair.get("status")=="pending" and pending_pair.get("expires",0)<time.time():
+        pending_pair["status"]="expired"; log_event("pair_expired",pending_pair.get("device_id","")[:8])
+    return pending_pair
+def pair_fp(mod): return hashlib.sha256(mod.encode()).hexdigest()[:12]
+def approve_page():
+    import html as _h
+    pp=pair_cleanup()
+    if not pp or pp.get("status")!="pending":
+        body="<h1>VERDE PAIRING</h1><p class=wait>No pending request.</p><p>Open Verde Portal on the Samsung and tap Pair.<br>This screen refreshes automatically.</p>"
+        return "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><meta http-equiv=refresh content=3><title>Verde Approve</title><style>body{background:#050807;color:#d8ffe9;font-family:system-ui;display:grid;place-items:center;min-height:100vh;margin:0;text-align:center;padding:20px}h1{letter-spacing:3px}.wait{font-size:28px;color:#ffb84d}</style></head><body><div>"+body+"</div></body></html>"
+    left=max(0,int(pp["expires"]-time.time()))
+    return f"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><meta http-equiv=refresh content=5><title>Verde Approve</title>
+<style>body{{background:#050807;color:#d8ffe9;font-family:system-ui;margin:0;padding:22px;text-align:center}}h1{{letter-spacing:3px}}
+.card{{background:#0b1512;border:2px solid #2a7a5c;border-radius:18px;padding:22px;max-width:560px;margin:18px auto;font-size:19px;line-height:1.55}}
+.mono{{font-family:monospace;word-break:break-all;color:#7fd8b2}}button{{width:min(92vw,560px);border:0;border-radius:18px;padding:34px 18px;font-size:38px;font-weight:900;letter-spacing:3px;margin:10px auto;display:block}}
+.approve{{background:#18c964;color:#02120a}}.deny{{background:#2a0b0b;color:#ff8a8a;border:2px solid #ff5a5a;font-size:22px;padding:18px}}</style></head><body>
+<h1>PAIR THIS DEVICE?</h1><div class=card><b>{_h.escape(pp['name'])}</b><br>From Samsung allowlist IP <span class=mono>{_h.escape(pp['ip'])}</span><br>
+Device <span class=mono>{_h.escape(pp['device_id'][:8])}</span> · Key fingerprint <span class=mono>{pair_fp(pp['pubkey_mod'])}</span><br>Expires in {left}s · Only approve if you just tapped Pair on your Samsung.</div>
+<form method=POST action=/pair/approve><input type=hidden name=request_id value="{pp['request_id']}"><input type=hidden name=approve_token value="{pp['approve_token']}"><button class=approve>✓ APPROVE</button></form>
+<form method=POST action=/pair/deny><input type=hidden name=request_id value="{pp['request_id']}"><input type=hidden name=approve_token value="{pp['approve_token']}"><button class=deny>DENY</button></form>
+</body></html>"""
+def pair_done_page(msg):
+    return "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><meta http-equiv=refresh content=4;url=/approve><title>Verde Approve</title><style>body{background:#050807;color:#3dffa8;font-family:system-ui;display:grid;place-items:center;min-height:100vh;margin:0;text-align:center}h1{font-size:44px}</style></head><body><h1>"+msg+"</h1></body></html>"
+
 def rsa_verify(mod_b64,exp_b64,sig_b64,msg):
     try:
         n=int.from_bytes(base64.b64decode(mod_b64),"big"); e=int.from_bytes(base64.b64decode(exp_b64),"big")
@@ -51,6 +79,133 @@ def rsa_verify(mod_b64,exp_b64,sig_b64,msg):
         expected=b"\x00\x01"+b"\xff"*(k-len(prefix)-len(digest)-3)+b"\x00"+prefix+digest
         return hmac.compare_digest(em,expected)
     except Exception: return False
+
+# --- v1.1 Samsung-only allowlist + intrusion monitor ---
+SEC_FILE=os.path.join(BASE,"security.json"); SEC_EVENTS=os.path.join(BASE,"security_events.jsonl")
+TV_IP=os.environ.get("TV_IP","192.168.4.23"); VERDE_IPS={"192.168.4.26","100.86.112.88","127.0.0.1","::1"}
+TRUST_XFF=os.environ.get("NODE_TRUST_XFF","")=="1"  # mock tests only; NEVER enable in production
+sec_lock=threading.Lock(); sec_state={"tv_adb":None,"verde_adb":None,"seen_conn":set(),"alert_last":{}}
+def load_security():
+    d={"allowlist":{"name":"Samsung Galaxy A42 (only device)","lan_ips":["192.168.4.28"],"tailnet_ips":[],"macs":[],"learned_ips":[],"paired_device_ids":[]},"lockdown":False}
+    try:
+        saved=json.load(open(SEC_FILE))
+        if isinstance(saved,dict):
+            d["allowlist"].update(saved.get("allowlist",{})); d["lockdown"]=bool(saved.get("lockdown",False))
+    except Exception: pass
+    return d
+def save_security(d):
+    os.makedirs(BASE,exist_ok=True); tmp=SEC_FILE+".tmp"
+    json.dump(d,open(tmp,"w"),indent=1); os.replace(tmp,SEC_FILE)
+    try: os.chmod(SEC_FILE,0o600)
+    except OSError: pass
+def allowed_ip(ip):
+    if ip in VERDE_IPS: return True
+    a=load_security()["allowlist"]
+    return ip in a.get("lan_ips",[])+a.get("tailnet_ips",[])+a.get("learned_ips",[])
+def learn_ip(ip,device_id):
+    if ip in VERDE_IPS: return
+    with sec_lock:
+        d=load_security(); a=d["allowlist"]
+        if ip not in a["learned_ips"]: a["learned_ips"].append(ip)
+        if device_id and device_id not in a["paired_device_ids"]: a["paired_device_ids"].append(device_id)
+        save_security(d)
+    log_event("samsung_ip_learned",ip+" device "+str(device_id)[:8])
+def sec_events(limit=100):
+    out=[]
+    try:
+        for line in open(SEC_EVENTS).read().splitlines()[-limit:]:
+            try: out.append(json.loads(line))
+            except Exception: pass
+    except OSError: pass
+    return out
+def intrusion(kind,severity,ip,detail):
+    ev={"id":secrets.token_hex(6),"ts":int(time.time()),"kind":kind,"severity":severity,"ip":ip,"detail":detail,"acked":False}
+    try:
+        os.makedirs(BASE,exist_ok=True)
+        with open(SEC_EVENTS,"a") as f: f.write(json.dumps(ev)+"\n")
+    except OSError: pass
+    log_event("INTRUSION_"+severity.upper(),kind+" "+str(ip)+" "+detail)
+    key=kind+"|"+str(ip); now=time.time()
+    with sec_lock:
+        last=sec_state["alert_last"].get(key,0); sec_state["alert_last"][key]=now
+    if severity in ("critical","high") and now-last>60:
+        alert("INTRUSION "+severity.upper()+": "+kind,"%s from %s. %s"%(kind,ip,detail))
+    return ev
+def parse_proc_net():
+    conns=[]
+    for fn in ("/proc/net/tcp","/proc/net/tcp6"):
+        try: lines=open(fn).read().splitlines()[1:]
+        except OSError: continue
+        for line in lines:
+            f=line.split()
+            if len(f)<4: continue
+            try:
+                lip,lport=f[1].rsplit(":",1); rip,rport=f[2].rsplit(":",1)
+                def dec(h):
+                    if len(h)==8: return ".".join(str(int(h[i:i+2],16)) for i in (6,4,2,0))
+                    return h
+                conns.append({"local_ip":dec(lip),"local_port":int(lport,16),"remote_ip":dec(rip),"remote_port":int(rport,16),"state":f[3]})
+            except Exception: pass
+    if not conns:
+        for cmd in (["ss","-tn"],["netstat","-tn"]):
+            rc,out,_=run(cmd,timeout=5)
+            if rc==0 and out:
+                for line in out.splitlines():
+                    m=re.findall(r"(\d+\.\d+\.\d+\.\d+):(\d+)",line)
+                    if len(m)>=2: conns.append({"local_ip":m[0][0],"local_port":int(m[0][1]),"remote_ip":m[1][0],"remote_port":int(m[1][1]),"state":"01" if "ESTAB" in line else "?"})
+                break
+    return conns
+def tcp_open(ip,port,timeout=2):
+    if MOCK: return os.environ.get("NODE_MOCK_TV_ADB","")=="1"
+    try:
+        s=socket.create_connection((ip,port),timeout=timeout); s.close(); return True
+    except OSError: return False
+def security_loop():
+    while True:
+        try:
+            conns=parse_proc_net(); now=time.time()
+            for c in conns:
+                if c["state"]!="01": continue  # ESTABLISHED only
+                rip=c["remote_ip"]
+                if c["local_port"]==5555 and not allowed_ip(rip):
+                    key="adb|"+rip
+                    if key not in sec_state["seen_conn"]:
+                        sec_state["seen_conn"].add(key)
+                        intrusion("adb_connection_verde","critical",rip,"Unknown device connected to verde ADB :5555 (not the Samsung)")
+                if c["local_port"]==PORT and not allowed_ip(rip):
+                    key="portal|"+rip
+                    if key not in sec_state["seen_conn"]:
+                        sec_state["seen_conn"].add(key)
+                        intrusion("portal_connection_unknown","high",rip,"Unknown device connected to verde portal :%d"%PORT)
+            tv=tcp_open(TV_IP,5555)
+            if sec_state["tv_adb"] is None: sec_state["tv_adb"]=tv
+            elif tv!=sec_state["tv_adb"]:
+                sec_state["tv_adb"]=tv
+                if tv: intrusion("tv_adb_exposed","medium",TV_IP,"BeyondTV5 ADB :5555 is OPEN. Anyone on Wi-Fi can shell the TV; disable TV debugging when not in use (Samsung is the only allowed controller)")
+                else: log_event("tv_adb_closed",TV_IP)
+            rc,out,_=run(["getprop","service.adb.tcp.port"],timeout=5)
+            verde_adb=out.strip() not in ("","-1","0")
+            if sec_state["verde_adb"] is None: sec_state["verde_adb"]=verde_adb
+            elif verde_adb!=sec_state["verde_adb"]:
+                sec_state["verde_adb"]=verde_adb
+                log_event("verde_adb_state","tcp port "+(out.strip() or "off"))
+            # Tailscale peers if CLI exists (Android app usually has none: honest no-op then)
+            rc,out,_=run(["tailscale","status","--json"],timeout=5)
+            if rc==0 and out:
+                try:
+                    peers=json.loads(out).get("Peer",{})
+                    for peer in peers.values():
+                        for ip in peer.get("TailscaleIPs",[]):
+                            if peer.get("Online") and not allowed_ip(ip):
+                                key="tspeer|"+ip
+                                if key not in sec_state["seen_conn"]:
+                                    sec_state["seen_conn"].add(key)
+                                    intrusion("tailscale_peer_unknown","high",ip,"Online tailnet peer not on Samsung allowlist: "+str(peer.get("HostName","?")))
+                except Exception: pass
+        except Exception as e:
+            log_event("security_loop_error",str(e))
+        time.sleep(10)
+
 state = {"started": time.time(), "last_snap": 0, "last_snap_hash": "", "last_snap_size": 0,
          "wifi": [], "wifi_seen": {}, "motion_events": 0}
 MOCK_JPEG = base64.b64decode("/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAUAQEAAAAAAAAAAAAAAAAAAAAA/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AvwH/2Q==")
@@ -150,7 +305,7 @@ def scan_loop():
     while True:
         try:
             nets = wifi_scan()
-            now = int(time.time()); new = []
+            now = int(time.time()); new = []; had_baseline = len(state["wifi_seen"]) > 0
             with lock:
                 state["wifi"] = nets
                 for n in nets:
@@ -160,6 +315,8 @@ def scan_loop():
                     if b: state["wifi_seen"][b] = now
             for item in new:
                 log_event("wifi_new", item)
+                if had_baseline and item.lower().startswith("henson "):
+                    intrusion("evil_twin_suspect","high","wifi","New BSSID broadcasting your SSID Henson: "+item)
             if new and len(state["wifi_seen"]) > len(nets):
                 alert("New Wi-Fi BSSID seen", "; ".join(new[:5]))
         except Exception as e:
@@ -181,6 +338,7 @@ pre{white-space:pre-wrap;word-break:break-word;background:#07100c;border:1px sol
 <div class=card><div class=k>Network / LAN</div><div class=v id=lan>checking</div><div>192.168.4.26:8788</div></div>
 <div class=card><div class=k>Camera</div><div class=v id=cams>checking</div><div>snapshot ~1fps</div></div>
 <div class=card><div class=k>Battery</div><div class=v id=batt>-</div><div id=uptime></div></div>
+<div class=card><div class=k>Intrusion alerts</div><div class=v id=sec>-</div><div>Samsung only</div></div>
 <div class=card><div class=k>Wi-Fi signals</div><div class=v id=wific>-</div><div id=motion></div></div>
 </div>
 <p><button onclick=all()>Refresh all</button><button onclick=snap()>Snapshot</button>
@@ -195,7 +353,7 @@ async function j(u){let r=await fetch(u);if(r.status==401){location='/login';thr
 async function show(u){try{$('out').textContent=JSON.stringify(await j('/'+u),null,1)}catch(e){}}
 async function all(){ // VPN + network + camera simultaneously
  snap();
- let [st,wf,ev]=await Promise.allSettled([j('/status'),j('/wifi'),j('/events')]);
+ let [st,wf,ev,se]=await Promise.allSettled([j('/status'),j('/wifi'),j('/events'),j('/security/events')]);if(se.status=='fulfilled'){$('sec').textContent=se.value.unacked+' unacked';$('sec').className='v '+(se.value.unacked?'bad':'ok')}
  if(st.status=='fulfilled'){let d=st.value;$('lan').textContent='ONLINE';$('lan').className='v ok';
   $('vpn').textContent=location.hostname.startsWith('100.')?'CONNECTED':'via LAN';$('vpn').className='v ok';
   $('batt').textContent=(d.battery.percentage??'-')+'% '+(d.battery.status||'');
@@ -236,13 +394,147 @@ class Handler(BaseHTTPRequestHandler):
             if part.startswith("node_session="):
                 sid = part.split("=", 1)[1]
                 with lock:
-                    exp = sessions.get(sid, 0)
+                    rec = sessions.get(sid)
+                    exp = rec.get("exp",0) if isinstance(rec,dict) else (rec or 0)
                     if exp > time.time(): return True
                     sessions.pop(sid, None)
         return False
-    def client_ip(self): return self.client_address[0] if self.client_address else "?"
+    def client_ip(self):
+        if TRUST_XFF and self.headers.get("X-Forwarded-For"):
+            return self.headers["X-Forwarded-For"].split(",")[0].strip()
+        return self.client_address[0] if self.client_address else "?"
+    def session_device(self):
+        for part in self.headers.get("Cookie","").split(";"):
+            part=part.strip()
+            if part.startswith("node_session="):
+                with lock:
+                    rec=sessions.get(part.split("=",1)[1])
+                if isinstance(rec,dict) and rec.get("exp",0)>time.time(): return rec.get("device")
+        return None
+    def paired_authed(self):
+        d=self.session_device(); return bool(d and d!="token")
+    def guard_unknown(self,q):
+        """Only the Samsung may use token/session auth. Paired handshake learns its IP."""
+        ip=self.client_ip()
+        if allowed_ip(ip): return True
+        if self.paired_authed():
+            learn_ip(ip,self.session_device()); return True
+        intrusion("unknown_device_access","critical",ip,"Non-Samsung device attempted authenticated portal access "+self.path)
+        return False
     def do_POST(self):
         u = urlparse(self.path)
+        if u.path in ("/pair/request","/pair/approve","/pair/deny"):
+            global pending_pair
+            ip=self.client_ip(); length=int(self.headers.get("Content-Length",0) or 0)
+            raw=self.rfile.read(min(length,16384)).decode("utf-8","ignore")
+            try: data=json.loads(raw or "{}")
+            except Exception: data={k:v[0] for k,v in parse_qs(raw).items()}
+            if u.path=="/pair/request":
+                if not allowed_ip(ip) or ip in VERDE_IPS:
+                    intrusion("pair_request_unknown","critical",ip,"Pairing requested from non-Samsung device - DENIED")
+                    return self.send_body(403,json.dumps({"error":"only the Samsung may request pairing"}))
+                now=time.time()
+                with lock:
+                    fails=[t for t in pair_fails.get(ip,[]) if now-t<300]; pair_fails[ip]=fails
+                if len(fails)>=5:
+                    intrusion("pair_request_rate_limited","high",ip,"Too many pairing requests from Samsung IP")
+                    return self.send_body(429,json.dumps({"error":"too many pairing requests, wait 5 minutes"}))
+                dev=str(data.get("device_id","")); mod=str(data.get("pubkey_mod","")); exp=str(data.get("pubkey_exp",""))
+                if not dev or not mod or not exp:
+                    return self.send_body(400,json.dumps({"error":"device_id and public key required"}))
+                paired=load_paired()
+                if paired.get(dev,{}).get("revoked"):
+                    intrusion("pair_request_revoked","critical",ip,"Revoked device requested pairing "+dev[:8])
+                    return self.send_body(403,json.dumps({"error":"device revoked on verde"}))
+                with lock:
+                    pp=pair_cleanup()
+                    if pp and pp.get("status")=="pending" and pp.get("device_id")!=dev:
+                        return self.send_body(409,json.dumps({"error":"another pairing is pending on verde","expires_in":max(0,int(pp["expires"]-now))}))
+                    if pp and pp.get("status")=="pending" and pp.get("device_id")==dev:
+                        return self.send_body(200,json.dumps({"ok":True,"status":"pending","request_id":pp["request_id"],"expires_in":max(0,int(pp["expires"]-now)),"approve_url":"/approve"}))
+                    pending_pair={"request_id":secrets.token_urlsafe(16),"approve_token":secrets.token_urlsafe(24),
+                        "device_id":dev,"name":str(data.get("name","Galaxy A42 Verde Portal"))[:64],
+                        "pubkey_mod":mod,"pubkey_exp":exp,"ip":ip,"requested_at":int(now),"expires":now+120,"status":"pending"}
+                    pair_fails.setdefault(ip,[]).append(now); pp=dict(pending_pair)
+                log_event("pair_request",dev[:8]+" "+ip+" fp "+pair_fp(mod))
+                intrusion("pair_request","medium",ip,"Pairing requested by Samsung "+dev[:8]+" - tap APPROVE on verde only if you initiated it")
+                alert("Verde pairing request","Tap APPROVE on verde to pair Samsung "+dev[:8]+" (expires 2 min)")
+                # Auto-show approve screen on verde browser (best effort, own device)
+                if not MOCK:
+                    try: subprocess.Popen(["am","start","-a","android.intent.action.VIEW","-d","http://127.0.0.1:%d/approve"%PORT],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                    except Exception: pass
+                return self.send_body(200,json.dumps({"ok":True,"status":"pending","request_id":pp["request_id"],"expires_in":120,"approve_url":"/approve"}))
+            # approve / deny: physical tap on verde (localhost/verde IP) or Samsung allowlist, + one-time token from page
+            if not allowed_ip(ip):
+                intrusion("pair_approve_unknown","critical",ip,"Approve/deny attempted from non-Samsung device - DENIED")
+                return self.send_body(403,"Only verde / the Samsung may approve.","text/plain; charset=utf-8")
+            with lock:
+                pp=pair_cleanup()
+                if not pp or pp.get("status")!="pending":
+                    return self.send_body(409,pair_done_page("NO PENDING REQUEST"),"text/html; charset=utf-8")
+                if not hmac.compare_digest(str(data.get("request_id","")),pp["request_id"]) or not hmac.compare_digest(str(data.get("approve_token","")),pp["approve_token"]):
+                    intrusion("pair_approve_bad_token","high",ip,"Approve/deny with wrong one-time token")
+                    return self.send_body(403,pair_done_page("DENIED — BAD TOKEN"),"text/html; charset=utf-8")
+                if u.path=="/pair/deny":
+                    pp["status"]="denied"; pending_pair=pp
+                    log_event("pair_denied",pp["device_id"][:8]+" by "+ip)
+                    intrusion("pair_denied","high",pp["ip"],"Pairing DENIED on verde for device "+pp["device_id"][:8])
+                    return self.send_body(200,pair_done_page("✕ DENIED"),"text/html; charset=utf-8")
+                paired=load_paired()
+                paired[pp["device_id"]]={"name":pp["name"],"pubkey_mod":pp["pubkey_mod"],"pubkey_exp":pp["pubkey_exp"],"paired_at":int(time.time()),"revoked":False}
+                save_paired(paired); pp["status"]="approved"; pending_pair=pp
+                dev=pp["device_id"]; req_ip=pp["ip"]
+            learn_ip(req_ip,dev)
+            log_event("pair_approved",dev[:8]+" approved from "+ip)
+            alert("Verde pairing approved","Samsung "+dev[:8]+" paired; app auto-login handshake next")
+            return self.send_body(200,pair_done_page("✓ APPROVED<br><small>Samsung auto-logging in…</small>"),"text/html; charset=utf-8")
+
+        if u.path.startswith("/security/"):
+            length=int(self.headers.get("Content-Length",0) or 0)
+            try: data=json.loads(self.rfile.read(min(length,16384)).decode() or "{}")
+            except Exception: data={}
+            if not self.authed({}) or not self.guard_unknown({}):
+                return self.send_body(401,json.dumps({"error":"paired Samsung session required"}))
+            if u.path=="/security/ack":
+                evs=sec_events(500); target=str(data.get("id","all"))
+                with sec_lock:
+                    with open(SEC_EVENTS,"w") as f:
+                        for e in evs:
+                            if target=="all" or e.get("id")==target: e["acked"]=True
+                            f.write(json.dumps(e)+"\n")
+                return self.send_body(200,json.dumps({"ok":True,"unacked":sum(1 for e in sec_events(500) if not e.get("acked"))}))
+            if not self.paired_authed():
+                intrusion("security_admin_nonpaired","high",self.client_ip(),"Token session tried security admin "+u.path+"; paired Samsung key required")
+                return self.send_body(403,json.dumps({"error":"paired Samsung device key required"}))
+            if u.path=="/security/allowlist":
+                with sec_lock:
+                    d=load_security(); a=d["allowlist"]; act=str(data.get("action","")); val=str(data.get("value","")).strip()
+                    field={"add_ip":"lan_ips","add_tailnet_ip":"tailnet_ips","add_mac":"macs"}.get(act)
+                    if field and val and val not in a[field]: a[field].append(val)
+                    if act=="remove_ip":
+                        for f in ("lan_ips","tailnet_ips","learned_ips"):
+                            if val in a[f]: a[f].remove(val)
+                    if act=="reset_samsung_only":
+                        a.update({"lan_ips":["192.168.4.28"],"tailnet_ips":[],"macs":[],"learned_ips":[]})
+                    save_security(d)
+                log_event("allowlist_change",act+" "+val+" by "+str(self.session_device())[:8])
+                return self.send_body(200,json.dumps({"ok":True,"allowlist":load_security()["allowlist"]}))
+            if u.path=="/security/lockdown":
+                on=bool(data.get("on",True))
+                with sec_lock:
+                    d=load_security(); d["lockdown"]=on; save_security(d)
+                    if on:
+                        keep=None
+                        for part in self.headers.get("Cookie","").split(";"):
+                            part=part.strip()
+                            if part.startswith("node_session="): keep=part.split("=",1)[1]
+                        with lock:
+                            for sid in list(sessions):
+                                if sid!=keep: sessions.pop(sid,None)
+                if on: intrusion("lockdown_on","critical",self.client_ip(),"LOCKDOWN enabled from Samsung: sessions revoked, token login disabled. Rotate token + disable verde/TV ADB (scripts/lockdown.sh)")
+                else: log_event("lockdown_off",self.client_ip())
+                return self.send_body(200,json.dumps({"ok":True,"lockdown":on,"guidance":"Rotate NODE_TOKEN in ~/.node.env + ~/.oldphone-node.env, re-pair, run scripts/lockdown.sh from Samsung to disable verde/TV ADB tcpip"}))
+            return self.send_body(404,json.dumps({"error":"not found"}))
         if u.path in ("/handshake","/handshake/revoke"):
             length=int(self.headers.get("Content-Length",0) or 0)
             try: data=json.loads(self.rfile.read(min(length,16384)).decode() or "{}")
@@ -261,6 +553,7 @@ class Handler(BaseHTTPRequestHandler):
             paired=load_paired(); rec=paired.get(dev)
             if rec and rec.get("revoked"):
                 log_event("handshake_revoked_denied",dev[:8])
+                intrusion("revoked_device_handshake","critical",self.client_ip(),"Revoked device attempted Verde Portal handshake "+dev[:8])
                 return self.send_body(403,json.dumps({"error":"device revoked on verde"}))
             proof=str(data.get("proof",""))
             proof_ok=bool(TOKEN and proof and hmac.compare_digest(proof,hmac.new(TOKEN.encode(),(nonce+"."+dev+"."+mod).encode(),hashlib.sha256).hexdigest()))
@@ -271,11 +564,13 @@ class Handler(BaseHTTPRequestHandler):
                 save_paired(paired); log_event("handshake_paired",dev[:8]+" "+self.client_ip())
             elif not (known_key and sig_ok):
                 log_event("handshake_denied",dev[:8]+" "+self.client_ip())
+                intrusion("handshake_denied","high" if not allowed_ip(self.client_ip()) else "medium",self.client_ip(),"Failed Verde Portal handshake (not the paired Samsung key) device "+dev[:8])
                 return self.send_body(401,json.dumps({"error":"pairing required: scan QR or enter token once"}))
             else:
                 log_event("handshake_ok",dev[:8]+" "+self.client_ip())
+            learn_ip(self.client_ip(),dev)
             sid=secrets.token_urlsafe(32)
-            with lock: sessions[sid]=time.time()+SESSION_TTL
+            with lock: sessions[sid]={"exp":time.time()+SESSION_TTL,"device":dev}
             body=json.dumps({"ok":True,"server_id":server_id(),"fingerprint":fingerprint(),"device_id":dev,"paired":True})
             self.send_response(200); self.send_header("Content-Type","application/json")
             self.send_header("Set-Cookie","node_session=%s; HttpOnly; SameSite=Lax; Path=/; Max-Age=%d"%(sid,SESSION_TTL))
@@ -292,10 +587,16 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0) or 0)
         body = self.rfile.read(min(length, 4096)).decode("utf-8", "ignore")
         given = parse_qs(body).get("token", [""])[0]
+        if load_security()["lockdown"]:
+            intrusion("login_during_lockdown","high",ip,"Portal token login attempted during LOCKDOWN")
+            return self.send_body(403, LOGIN.replace("__ERR__", "LOCKDOWN: token login disabled. Use paired Samsung app."), "text/html; charset=utf-8")
+        if TOKEN and hmac.compare_digest(given, TOKEN) and not allowed_ip(ip):
+            intrusion("token_login_unknown_device","critical",ip,"Correct node token presented from non-Samsung device - DENIED. Rotate token now")
+            return self.send_body(403, LOGIN.replace("__ERR__", "Only the Samsung may log in."), "text/html; charset=utf-8")
         if TOKEN and hmac.compare_digest(given, TOKEN):
             sid = secrets.token_urlsafe(32)
             with lock:
-                sessions[sid] = now + SESSION_TTL; login_fails.pop(ip, None)
+                sessions[sid] = {"exp":now + SESSION_TTL,"device":"token"}; login_fails.pop(ip, None)
             log_event("login_ok", ip)
             self.send_response(303)
             self.send_header("Location", "/")
@@ -303,6 +604,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0"); self.end_headers(); return
         with lock: login_fails.setdefault(ip, []).append(now)
         log_event("login_fail", ip)
+        intrusion("login_fail","high" if not allowed_ip(ip) else "medium",ip,"Failed verde portal login")
         return self.send_body(401, LOGIN.replace("__ERR__", "Wrong token."), "text/html; charset=utf-8")
     def do_GET(self):
         u = urlparse(self.path); q = parse_qs(u.query); path = u.path
@@ -312,6 +614,21 @@ class Handler(BaseHTTPRequestHandler):
                 for k in [k for k,v in nonces.items() if v<time.time()]: nonces.pop(k,None)
                 nonces[nonce]=time.time()+120
             return self.send_body(200,json.dumps({"server_id":server_id(),"fingerprint":fingerprint(),"nonce":nonce,"expires_in":120}))
+        if path == "/approve":
+            if not allowed_ip(self.client_ip()):
+                intrusion("approve_page_unknown","critical",self.client_ip(),"Approve screen opened from non-Samsung device - DENIED")
+                return self.send_body(403,"Only verde / the Samsung may open the approve screen.","text/plain; charset=utf-8")
+            return self.send_body(200,approve_page(),"text/html; charset=utf-8")
+        if path == "/pair/status":
+            if not allowed_ip(self.client_ip()):
+                intrusion("pair_status_unknown","high",self.client_ip(),"Pair status checked from non-Samsung device")
+                return self.send_body(403,json.dumps({"error":"only the Samsung"}))
+            with lock: pp=pair_cleanup()
+            dev=q.get("device_id",[""])[0]; rid=q.get("request_id",[""])[0]
+            if not pp or (dev and pp.get("device_id")!=dev) or (rid and pp.get("request_id")!=rid):
+                return self.send_body(200,json.dumps({"status":"none"}))
+            return self.send_body(200,json.dumps({"status":pp["status"],"request_id":pp["request_id"],
+                "expires_in":max(0,int(pp["expires"]-time.time())),"fingerprint":fingerprint(),"server_id":server_id()}))
         if path == "/health":
             return self.send_body(200, json.dumps({"ok": True, "port": PORT}))
         if path == "/login":
@@ -329,11 +646,26 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(303); self.send_header("Location", "/login")
             self.send_header("Set-Cookie", "node_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
             self.send_header("Content-Length", "0"); self.end_headers(); return
+        if path.startswith("/security/"):
+            if not self.authed(q) or not self.guard_unknown(q):
+                return self.send_body(401, json.dumps({"error": "paired Samsung session required"}))
+            evs=sec_events(100)
+            if path=="/security/events":
+                return self.send_body(200,json.dumps({"events":evs,"unacked":sum(1 for e in evs if not e.get("acked")),"lockdown":load_security()["lockdown"]}))
+            if path=="/security/allowlist":
+                return self.send_body(200,json.dumps({"allowlist":load_security()["allowlist"],"lockdown":load_security()["lockdown"],"note":"IP/MAC are spoofable hints; paired RSA device key is the strong Samsung identity"}))
+            return self.send_body(404,json.dumps({"error":"not found"}))
         if not self.authed(q):
+            if path not in ("/",) and not allowed_ip(self.client_ip()):
+                intrusion("unknown_device_probe","high",self.client_ip(),"Non-Samsung device probed verde portal "+path)
             if path == "/" or "text/html" in self.headers.get("Accept", ""):
                 self.send_response(303); self.send_header("Location", "/login")
                 self.send_header("Content-Length", "0"); self.end_headers(); return
             return self.send_body(401, json.dumps({"error": "token required"}))
+        if not self.guard_unknown(q):
+            return self.send_body(403, json.dumps({"error": "only the Samsung may access this node"}))
+        if load_security()["lockdown"] and not self.paired_authed():
+            return self.send_body(403, json.dumps({"error": "LOCKDOWN: paired Samsung app only"}))
         try:
             if path == "/":
                 return self.send_body(200, PAGE, "text/html; charset=utf-8")
@@ -362,7 +694,8 @@ class Handler(BaseHTTPRequestHandler):
                           "motion_events": state["motion_events"],
                           "wifi_count": len(state["wifi"]),
                           "bssids_seen_total": len(state["wifi_seen"])}
-                st.update({"ip": lan_ip(), "port": PORT, "battery": battery(),
+                evs=sec_events(100)
+                st.update({"security":{"unacked":sum(1 for e in evs if not e.get("acked")),"lockdown":load_security()["lockdown"],"tv_adb_open":sec_state["tv_adb"],"verde_adb_tcp":sec_state["verde_adb"],"allowlist_name":load_security()["allowlist"].get("name")},"ip": lan_ip(), "port": PORT, "battery": battery(),
                            "ip_webcam_mjpeg": ip_webcam_url(),
                            "snapshot_url": "/snapshot", "stream_note": "snapshot refresh ~1fps; IP Webcam app gives true MJPEG/RTSP if installed"})
                 return self.send_body(200, json.dumps(st))
@@ -375,6 +708,7 @@ def main():
     if not TOKEN:
         print("NODE_TOKEN empty - refusing to start (set ~/.node.env)"); return 2
     threading.Thread(target=scan_loop, daemon=True).start()
+    threading.Thread(target=security_loop, daemon=True).start()
     log_event("start", "port %d ip %s" % (PORT, lan_ip()))
     print("oldphone-node http://%s:%d/  (token required)" % (lan_ip(), PORT))
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

@@ -7,6 +7,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -126,7 +127,8 @@ data class Ui(
     val phase: String = "STARTING", val base: String = "", val detail: String = "Discovering verde…",
     val fingerprint: String = "", val mismatch: Boolean = false,
     val status: JSONObject? = null, val wifi: JSONObject? = null, val events: List<String> = emptyList(),
-    val bitmap: Bitmap? = null, val paired: Boolean = false
+    val bitmap: Bitmap? = null, val paired: Boolean = false,
+    val secEvents: List<JSONObject> = emptyList(), val secUnacked: Int = 0, val lockdown: Boolean = false, val allowlist: String = ""
 )
 
 class MainActivity : ComponentActivity() {
@@ -134,6 +136,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         pairToken.value = intent?.data?.getQueryParameter("token")
+        if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7)
+        AlertService.start(this)
         setContent { Portal(pairToken) }
     }
     override fun onNewIntent(intent: Intent) {
@@ -153,6 +157,7 @@ fun Portal(pairToken: MutableState<String?>) {
     var cookie by remember { mutableStateOf<String?>(null) }
     var paste by remember { mutableStateOf("") }
     var tick by remember { mutableIntStateOf(0) }
+    var confirmLock by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     suspend fun handshake(base: String, token: String?): Pair<String, JSONObject> {
@@ -172,6 +177,59 @@ fun Portal(pairToken: MutableState<String?>) {
         return ck to JSONObject(r.body)
     }
 
+    suspend fun finishLive(base: String, ck: String, hs: JSONObject, tokenOverride: String? = null): Boolean {
+        val fp = hs.optString("fingerprint"); val known = store.fingerprint
+        if (known != null && known != fp) {
+            ui = ui.copy(phase = "WARNING", base = base, fingerprint = fp, mismatch = true,
+                detail = "Server fingerprint changed. Known $known, now $fp. Re-pair only if you rebuilt verde.")
+            return false
+        }
+        if (tokenOverride != null) store.saveToken(tokenOverride)
+        store.fingerprint = fp; store.paired = true; cookie = ck
+        ui = ui.copy(phase = "LIVE", base = base, fingerprint = fp, paired = true,
+            detail = "Mutual handshake verified · ${Endpoints.label(base)}")
+        return true
+    }
+
+    // v1.2: tap Pair -> verde shows ONE huge APPROVE button -> auto handshake/login. No token/QR/clipboard.
+    suspend fun pairWithApprove() {
+        ui = ui.copy(phase = "PAIRING", detail = "Finding verde…", mismatch = false)
+        var lastErr = "verde unreachable"
+        for (base in Endpoints.ALL) {
+            try {
+                val health = http("GET", "$base/health", timeout = 3500)
+                if (health.code != 200) { lastErr = "${Endpoints.label(base)} health ${health.code}"; continue }
+                val pub = store.rsaPublic()
+                val mod = Base64.encodeToString(pub.modulus.toByteArray(), Base64.NO_WRAP)
+                val exp = Base64.encodeToString(pub.publicExponent.toByteArray(), Base64.NO_WRAP)
+                val req = http("POST", "$base/pair/request", json = JSONObject()
+                    .put("device_id", store.deviceId).put("name", "Galaxy A42 Verde Portal")
+                    .put("pubkey_mod", mod).put("pubkey_exp", exp).toString())
+                if (req.code != 200) throw Exception(JSONObject(req.body).optString("error", "pair request ${req.code}"))
+                val rid = JSONObject(req.body).optString("request_id")
+                ui = ui.copy(phase = "WAITING APPROVAL", base = base,
+                    detail = "👉 Tap the big APPROVE button on verde now. Expires in 2 minutes. Auto-login follows.")
+                val deadline = System.currentTimeMillis() + 125_000
+                while (System.currentTimeMillis() < deadline) {
+                    delay(2000)
+                    val st = http("GET", "$base/pair/status?device_id=${store.deviceId}&request_id=$rid", timeout = 4000)
+                    if (st.code != 200) continue
+                    when (JSONObject(st.body).optString("status")) {
+                        "approved" -> {
+                            ui = ui.copy(phase = "APPROVED", detail = "Approved on verde — auto handshake/login…")
+                            val (ck, hs) = handshake(base, null)
+                            if (finishLive(base, ck, hs)) return else return
+                        }
+                        "denied" -> { ui = ui.copy(phase = "PAIRING DENIED", detail = "Denied on verde. Tap Pair to try again."); return }
+                        "expired", "none" -> { ui = ui.copy(phase = "PAIRING EXPIRED", detail = "Approval window expired. Tap Pair again."); return }
+                    }
+                }
+                ui = ui.copy(phase = "PAIRING EXPIRED", detail = "No approval in 2 minutes. Tap Pair again."); return
+            } catch (e: Exception) { lastErr = "${Endpoints.label(base)}: ${e.message}" }
+        }
+        ui = ui.copy(phase = "PAIRING REQUIRED", detail = lastErr)
+    }
+
     suspend fun connect(tokenOverride: String? = null) {
         ui = ui.copy(phase = "CONNECTING", detail = "Tailnet first, LAN fallback…", mismatch = false)
         val token = tokenOverride ?: store.token()
@@ -181,20 +239,11 @@ fun Portal(pairToken: MutableState<String?>) {
                 val health = http("GET", "$base/health", timeout = 3500)
                 if (health.code != 200) { lastErr = "${Endpoints.label(base)} health ${health.code}"; continue }
                 val (ck, hs) = handshake(base, token)
-                val fp = hs.optString("fingerprint")
-                val known = store.fingerprint
-                if (known != null && known != fp) {
-                    ui = ui.copy(phase = "WARNING", base = base, fingerprint = fp, mismatch = true,
-                        detail = "Server fingerprint changed. Known $known, now $fp. Re-pair only if you rebuilt verde.")
-                    return
-                }
-                if (tokenOverride != null) store.saveToken(tokenOverride)
-                store.fingerprint = fp; store.paired = true; cookie = ck
-                ui = ui.copy(phase = "LIVE", base = base, fingerprint = fp, paired = true,
-                    detail = "Mutual handshake verified · ${Endpoints.label(base)}")
+                finishLive(base, ck, hs, tokenOverride)
                 return
             } catch (e: Exception) { lastErr = "${Endpoints.label(base)}: ${e.message}" }
         }
+        if (!store.paired && tokenOverride == null) { pairWithApprove(); return }
         ui = ui.copy(phase = if (store.paired) "OFFLINE" else "PAIRING REQUIRED", detail = lastErr)
     }
 
@@ -210,14 +259,20 @@ fun Portal(pairToken: MutableState<String?>) {
                 val st = async(Dispatchers.IO) { http("GET", "$base/status", ck) }
                 val wf = async(Dispatchers.IO) { http("GET", "$base/wifi", ck) }
                 val ev = async(Dispatchers.IO) { http("GET", "$base/events", ck) }
+                val se = async(Dispatchers.IO) { http("GET", "$base/security/events", ck) }
+                val al = async(Dispatchers.IO) { http("GET", "$base/security/allowlist", ck) }
                 val bm = async(Dispatchers.IO) { httpBitmap("$base/snapshot?t=${System.currentTimeMillis()}", ck) }
-                val s = st.await(); val w = wf.await(); val e = ev.await(); val b = bm.await()
+                val s = st.await(); val w = wf.await(); val e = ev.await(); val b = bm.await(); val sec = se.await(); val allow = al.await()
                 if (s.code == 401) { cookie = null; connect(); break }
                 ui = ui.copy(
                     status = if (s.code == 200) JSONObject(s.body) else ui.status,
                     wifi = if (w.code == 200) JSONObject(w.body) else ui.wifi,
                     events = if (e.code == 200) JSONObject(e.body).optJSONArray("events")?.let { a -> List(a.length()) { a.optString(it) } } ?: ui.events else ui.events,
-                    bitmap = b ?: ui.bitmap)
+                    bitmap = b ?: ui.bitmap,
+                    secEvents = if (sec.code == 200) JSONObject(sec.body).optJSONArray("events")?.let { a -> List(a.length()) { a.optJSONObject(it) ?: JSONObject() } } ?: ui.secEvents else ui.secEvents,
+                    secUnacked = if (sec.code == 200) JSONObject(sec.body).optInt("unacked", 0) else ui.secUnacked,
+                    lockdown = if (sec.code == 200) JSONObject(sec.body).optBoolean("lockdown", false) else ui.lockdown,
+                    allowlist = if (allow.code == 200) JSONObject(allow.body).optJSONObject("allowlist")?.toString() ?: ui.allowlist else ui.allowlist)
             } catch (e: Exception) { ui = ui.copy(detail = "Poll: ${e.message}") }
             delay(2500)
         }
@@ -256,8 +311,12 @@ fun Portal(pairToken: MutableState<String?>) {
 
             if (!ui.paired || ui.phase == "PAIRING REQUIRED" || ui.mismatch) {
                 Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Panel).border(1.dp, Line, RoundedCornerShape(16.dp)).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("PAIR THIS PHONE", fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-                    Text("Scan the pairing QR generated by install-portal.sh, or paste the node token once. It is stored Keystore-encrypted; after pairing, RSA handshake logs in automatically with no token sent.", color = Dim, fontSize = 13.sp)
+                    Text("PAIR THIS PHONE — ONE APPROVE TAP", fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+                    Text("Tap Pair below, then tap the single huge APPROVE button on verde. This phone auto-completes the handshake and logs in — no token typing, clipboard or QR. Request expires in 2 minutes; only this Samsung can request or approve.", color = Dim, fontSize = 13.sp)
+                    Button(onClick = { scope.launch { pairWithApprove() } }, modifier = Modifier.fillMaxWidth().height(64.dp)) {
+                        Text(if (ui.phase == "WAITING APPROVAL") "WAITING — TAP APPROVE ON VERDE" else "▶ PAIR — APPROVE ON VERDE", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Text("Fallback only (QR/token):", color = Dim, fontSize = 12.sp)
                     OutlinedTextField(paste, { paste = it }, label = { Text("Node token (once)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(onClick = { scope.launch { connect(paste.trim()) } }, enabled = paste.isNotBlank()) { Text("Pair + login") }
@@ -290,6 +349,48 @@ fun Portal(pairToken: MutableState<String?>) {
                 }, modifier = Modifier.weight(1f)) { Text("Revoke pairing") }
             }
 
+            // INTRUSION CENTER - Samsung only
+            if (ui.secUnacked > 0) {
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Color(0xFF2A0B0B)).border(2.dp, Red, RoundedCornerShape(16.dp)).padding(16.dp)) {
+                    Text("⚠ INTRUSION ALERTS: ${ui.secUnacked} UNACKNOWLEDGED", color = Red, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                    Text("Unknown device / ADB / portal attempt on TV, verde or portal. Only this Samsung is allowed.", color = Color.White, fontSize = 13.sp)
+                }
+            }
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Panel).border(1.dp, if (ui.secUnacked > 0) Red else Line, RoundedCornerShape(16.dp)).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("INTRUSION CENTER", fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+                    Pill(if (ui.lockdown) "LOCKDOWN" else if (ui.secUnacked > 0) "${ui.secUnacked} ALERTS" else "SAMSUNG ONLY", if (ui.lockdown || ui.secUnacked > 0) Red else Mint)
+                }
+                Text("Allowlist: this Samsung (paired RSA key = strong identity; IP/MAC are spoofable hints). Guard service polls verde every 15s and notifies immediately. TV/verde ADB probes, failed logins/handshakes and unknown IPs alert here + notification.", color = Dim, fontSize = 12.sp)
+                if (ui.allowlist.isNotEmpty()) Text(ui.allowlist, color = Dim, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                if (ui.secEvents.isEmpty()) Text("No intrusion events. Guard watching.", color = Mint, fontSize = 13.sp)
+                else ui.secEvents.takeLast(12).reversed().forEach { e ->
+                    val sev = e.optString("severity")
+                    Text("${sev.uppercase()}  ${e.optString("kind")}  ${e.optString("ip")}${if (e.optBoolean("acked")) "  ✓" else ""}",
+                        color = if (sev == "critical" || sev == "high") Red else Amber, fontSize = 12.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                    Text(e.optString("detail"), color = Dim, fontSize = 11.sp)
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(onClick = {
+                        scope.launch(Dispatchers.IO) {
+                            val ck = cookie; val base = ui.base
+                            if (ck != null && base.isNotEmpty()) try { http("POST", "$base/security/ack", ck, JSONObject().put("id", "all").toString()) } catch (e: Exception) {}
+                            withContext(Dispatchers.Main) { tick++ }
+                        }
+                    }, modifier = Modifier.weight(1f)) { Text("Acknowledge all") }
+                    Button(onClick = {
+                        if (!confirmLock && !ui.lockdown) { confirmLock = true }
+                        else scope.launch(Dispatchers.IO) {
+                            val ck = cookie; val base = ui.base
+                            if (ck != null && base.isNotEmpty()) try { http("POST", "$base/security/lockdown", ck, JSONObject().put("on", !ui.lockdown).toString()) } catch (e: Exception) {}
+                            withContext(Dispatchers.Main) { confirmLock = false; tick++ }
+                        }
+                    }, modifier = Modifier.weight(1f), colors = ButtonDefaults.buttonColors(containerColor = if (ui.lockdown) Mint else Red)) {
+                        Text(if (ui.lockdown) "Lift lockdown" else if (confirmLock) "CONFIRM LOCKDOWN" else "LOCKDOWN")
+                    }
+                }
+                if (confirmLock) Text("Lockdown revokes all sessions, disables token login (paired Samsung only). Then rotate token + run scripts/lockdown.sh to disable verde/TV ADB.", color = Amber, fontSize = 12.sp)
+            }
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Panel).border(1.dp, Line, RoundedCornerShape(16.dp)).padding(16.dp)) {
                 Text("WI-FI", fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
                 val nets = ui.wifi?.optJSONArray("networks")

@@ -45,3 +45,23 @@ handshakes automatically. Without VPN the portal is unreachable from the interne
 ## Security
 Token never embedded in zip/APK/chat. Pairing QR/deep link contains the token: keep private,
 delete the QR after pairing. LAN/tailnet only, never port-forward 8788. Household camera notice.
+
+## v1.1 Samsung-only + intrusion alerts (critical)
+Only Cody's Samsung Galaxy A42 may contact verde/portal/TV via ADB or developer tools.
+- Strong identity = paired RSA device key. IP/MAC allowlist entries are spoofable hints:
+  Samsung LAN `192.168.4.28` default; Samsung tailnet IP is learned automatically on a
+  successful paired handshake; add MAC/tailnet IP in Intrusion Center allowlist if desired.
+- Verde monitor alerts immediately (Samsung receiver POST + app guard notification) on:
+  unknown ADB :5555 connection to verde, unknown IP probing/using portal :8788, failed
+  login/handshake, revoked device, correct token from unknown device (denied), new Henson
+  BSSID (evil-twin suspect), TV ADB :5555 opening, unknown online Tailscale peer (if CLI).
+- Honest limits: Android TV cannot list ADB clients; verde can only see TV ADB reachability
+  and its own sockets (Android may hide other apps' sockets). Best TV defence: keep TV
+  debugging OFF except while the Samsung is controlling it. `scripts/lockdown.sh` closes
+  verde + TV ADB-over-TCP from the Samsung.
+- LOCKDOWN in app: revokes sessions, disables token login, paired Samsung app only.
+  Then rotate token (guidance shown) and run lockdown.sh.
+
+
+## v1.2 Single APPROVE pairing
+Open Verde Portal on the Samsung: it auto-discovers verde (tailnet first) and auto-requests pairing. Verde pops its approve screen (or open http://100.86.112.88:8788/approve from the Samsung / http://127.0.0.1:8788/approve on verde). One huge **APPROVE** button shows device name, key fingerprint and IP; expires in 2 minutes, one pending at a time, Deny below. Tap APPROVE and the app auto-completes the RSA handshake and logs in — no token, QR or clipboard. Only the allowlisted Samsung can request; only verde/Samsung with the page's one-time token can approve/deny; every request alerts + audits. If a token was ever shown in a screenshot/clipboard suggestion, rotate it after pairing (update ~/.node.env on verde + ~/.oldphone-node.env on Samsung, restart node; paired RSA login is unaffected).
