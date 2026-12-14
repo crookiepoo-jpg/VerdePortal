@@ -65,3 +65,10 @@
 - Master verde-complete.sh auto-fixes Tailscale: detects Samsung tailnet IP (opens Tailscale app if detection fails), verifies tailnet health + authenticated /status with retries (15s, was one 5s shot), on empty/403 auto re-seeds allowlist via ADB helper + focus-verified restart (no semicolon typing) + re-verifies, then opens Tailscale on Samsung+verde with Always-on guidance and retries. Still failing = fail loud named TAILSCALE STATUS FAILED with HTTP code/body.
 - /status battery cached 60s / 3s timeout (termux-battery-status could block 10s > curl timeout = empty tailnet status).
 - Samsung-only + intrusion preserved: unknown approve/version 403 + intrusion event, unauth security/camera 401.
+
+## 1.6.0 — TV-USB charging + LAN integration
+- Node battery normalized (source usb/ac/wireless, charging, usb_powered); power inference: TV USB likely / standby USB / AC / NOT charging.
+- New authed `/lan` `/power` `/tv`: verde battery+power, BeyondTV5 online/cast/ADB, Samsung receiver/dashboard links, alert flags. `/status` carries `power`+`lan`.
+- Power loop alerts (Samsung receiver): charging lost/restored, battery low <30 / critical <15, TV off + verde discharging (standby USB cut).
+- Portal app + web GUI: TV POWER / CHARGING and TV / LAN cards.
+- `scripts/tv-usb-charge-setup.sh`: one-command setup/verify + standby USB test. Software cannot force a dead TV USB port to supply power.

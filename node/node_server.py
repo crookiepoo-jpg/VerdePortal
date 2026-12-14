@@ -10,7 +10,7 @@ BASE = os.path.join(HOME, "oldphone-node")
 EVENTS = os.path.join(BASE, "events.log")
 SNAP = os.path.join(BASE, "snapshot.jpg")
 PORT = int(os.environ.get("NODE_PORT", "8788"))
-SERVER_VERSION = "1.5.0"  # master script verifies this after restart; old server = fail loud
+SERVER_VERSION = "1.6.0"  # master script verifies this after restart; old server = fail loud
 TOKEN = os.environ.get("NODE_TOKEN", "")
 ALERT_URL = os.environ.get("ALERT_URL", "http://192.168.4.28:8787/tv-event")  # main Samsung receiver
 MOCK = os.environ.get("NODE_MOCK", "") == "1"
@@ -464,12 +464,79 @@ def wifi_scan():
 
 _battery_cache={"ts":0,"val":{}}
 def battery():
-    if MOCK: return {"percentage": 100, "status": "CHARGING"}
-    if time.time()-_battery_cache["ts"]<60: return _battery_cache["val"]
+    if MOCK:
+        pct=int(os.environ.get("NODE_MOCK_BATT","87")); plugged=os.environ.get("NODE_MOCK_PLUGGED","PLUGGED_USB")
+        return normalize_battery({"percentage":pct,"status":"CHARGING" if plugged!="UNPLUGGED" else "DISCHARGING","plugged":plugged,"temperature":31.0,"health":"GOOD"})
+    if time.time()-_battery_cache["ts"]<30: return _battery_cache["val"]
     rc, out, _ = run(["termux-battery-status"], timeout=3)
     try: val=json.loads(out) if rc == 0 else {}
     except ValueError: val={}
+    val=normalize_battery(val)
     _battery_cache.update(ts=time.time(),val=val); return val
+def normalize_battery(val):
+    val=dict(val or {})
+    plugged=str(val.get("plugged") or "").upper()
+    status=str(val.get("status") or "").upper()
+    source={"PLUGGED_USB":"usb","PLUGGED_AC":"ac","PLUGGED_WIRELESS":"wireless"}.get(plugged,"none" if plugged in ("UNPLUGGED","") else plugged.lower())
+    val["plugged"]=plugged or "UNPLUGGED"; val["power_source"]=source
+    val["charging"]=status=="CHARGING" or (source!="none" and status!="DISCHARGING")
+    val["usb_powered"]=source=="usb"; val["ac_powered"]=source=="ac"
+    return val
+# --- v1.6 TV-USB charging + LAN integration (BeyondTV5 <-> verde <-> Samsung) ---
+SAMSUNG_LAN=os.environ.get("SAMSUNG_LAN","192.168.4.28"); SAMSUNG_TAILNET=os.environ.get("SAMSUNG_TAILNET","100.68.211.98")
+VERDE_TAILNET=os.environ.get("VERDE_TAILNET","100.86.112.88")
+_tv_cache={"ts":0,"val":{}}
+def tv_state():
+    if time.time()-_tv_cache["ts"]<30 and _tv_cache["val"]: return _tv_cache["val"]
+    if MOCK:
+        on=os.environ.get("NODE_MOCK_TV_ON","1")=="1"
+        v={"ip":TV_IP,"online":on,"cast_open":on,"adb_open":os.environ.get("NODE_MOCK_TV_ADB","")=="1","agent":"TV Agent (outbound to Samsung receiver)"}
+    else:
+        cast=tcp_open(TV_IP,8008,timeout=1) or tcp_open(TV_IP,6466,timeout=1)
+        adb=bool(sec_state.get("tv_adb"))
+        v={"ip":TV_IP,"online":bool(cast or adb),"cast_open":bool(cast),"adb_open":adb,"agent":"TV Agent (outbound to Samsung receiver)"}
+    _tv_cache.update(ts=time.time(),val=v); return v
+def power_state(bat=None,tv=None):
+    bat=bat if bat is not None else battery(); tv=tv if tv is not None else tv_state()
+    src=bat.get("power_source","none"); charging=bool(bat.get("charging")); pct=bat.get("percentage")
+    if src=="usb" and charging and tv.get("online"): infer="charging from TV USB (TV on, USB power present)"
+    elif src=="usb" and charging: infer="charging from USB while TV appears off/standby (standby USB power works, or another USB source)"
+    elif src=="ac": infer="charging from AC adapter (not TV USB)"
+    elif src=="wireless": infer="charging wirelessly (not TV USB)"
+    elif charging: infer="charging, source unknown"
+    else: infer="NOT charging - TV USB port may be off in standby, cable/port fault, or unplugged. Software cannot make a dead TV USB port supply power."
+    return {"charging":charging,"source":src,"usb_powered":bool(bat.get("usb_powered")),"percentage":pct,
+            "temperature":bat.get("temperature"),"health":bat.get("health"),"inference":infer,
+            "tv_usb_likely":bool(src=="usb" and charging),"low":isinstance(pct,(int,float)) and pct<30,
+            "critical":isinstance(pct,(int,float)) and pct<15}
+def lan_state():
+    bat=battery(); tv=tv_state(); pw=power_state(bat,tv)
+    return {"version":SERVER_VERSION,"ts":int(time.time()),
+      "verde":{"lan_ip":lan_ip(),"tailnet_ip":VERDE_TAILNET,"port":PORT,"battery":bat,"power":pw,
+               "portal_lan":"http://%s:%d/login"%(lan_ip(),PORT),"portal_tailnet":"http://%s:%d/login"%(VERDE_TAILNET,PORT)},
+      "tv":dict(tv,**{"name":"BeyondTV5","usb_charging_verde":pw["tv_usb_likely"]}),
+      "samsung":{"lan_ip":SAMSUNG_LAN,"tailnet_ip":SAMSUNG_TAILNET,"receiver":"http://%s:8787"%SAMSUNG_LAN,
+                 "dashboard":"http://%s:8787/dashboard"%SAMSUNG_LAN},
+      "alerts":{"not_charging":not pw["charging"],"battery_low":pw["low"],"battery_critical":pw["critical"],
+                "tv_offline":not tv.get("online"),"tv_adb_open":bool(tv.get("adb_open"))}}
+_power_state={"charging":None,"low":False,"crit":False,"tv_online":None,"since":time.time()}
+def power_loop():
+    while True:
+        try:
+            pw=power_state(); tv=tv_state(); now=time.time()
+            if _power_state["charging"] is True and not pw["charging"]:
+                log_event("power_lost",pw["inference"]); alert("Verde NOT charging","Battery %s%%. %s"%(pw["percentage"],pw["inference"]))
+            if _power_state["charging"] is False and pw["charging"]:
+                log_event("power_restored",pw["inference"]); alert("Verde charging again","Battery %s%% via %s. %s"%(pw["percentage"],pw["source"],pw["inference"]))
+            if pw["critical"] and not _power_state["crit"]:
+                alert("Verde battery CRITICAL","%s%% - plug verde into TV USB (HDD port) or AC now."%pw["percentage"])
+            elif pw["low"] and not _power_state["low"] and not pw["charging"]:
+                alert("Verde battery low","%s%% and not charging. Check TV USB cable/port; TV may cut USB power in standby."%pw["percentage"])
+            if _power_state["tv_online"] is True and not tv.get("online") and not pw["charging"]:
+                alert("TV off and verde not charging","BeyondTV5 unreachable and verde discharging at %s%% - standby USB power appears OFF on this TV."%pw["percentage"])
+            _power_state.update(charging=pw["charging"],low=pw["low"],crit=pw["critical"],tv_online=tv.get("online"))
+        except Exception as e: log_event("power_loop_error",str(e))
+        time.sleep(60)
 
 def ip_webcam_url():
     """True video option: IP Webcam app (com.pas.webcam) serves MJPEG on :8080."""
@@ -518,6 +585,7 @@ pre{white-space:pre-wrap;word-break:break-word;background:#07100c;border:1px sol
 <div class=card><div class=k>VerdeCam</div><div class=v id=cams>checking</div><div>app MJPEG/snapshot, self-healing</div></div>
 <div class=card><div class=k>Battery</div><div class=v id=batt>-</div><div id=uptime></div></div>
 <div class=card><div class=k>Intrusion alerts</div><div class=v id=sec>-</div><div>Samsung only</div></div>
+<div class=card><div class=k>TV / Charging</div><div class=v id=tvp>-</div><div id=tvd>verde on TV USB</div></div>
 <div class=card><div class=k>Wi-Fi signals</div><div class=v id=wific>-</div><div id=motion></div></div>
 </div>
 <p><button onclick=all()>Refresh all</button><button onclick=snap()>Snapshot</button>
@@ -536,7 +604,7 @@ async function all(){ // VPN + network + camera simultaneously
  if(st.status=='fulfilled'){let d=st.value;$('lan').textContent='ONLINE';$('lan').className='v ok';
   $('vpn').textContent=location.hostname.startsWith('100.')?'CONNECTED':'via LAN';$('vpn').className='v ok';
   $('batt').textContent=(d.battery.percentage??'-')+'% '+(d.battery.status||'');
-  $('uptime').textContent='up '+d.uptime_s+'s';$('wific').textContent=d.wifi_count+' nets / '+d.bssids_seen_total+' BSSIDs';
+  $('uptime').textContent='up '+d.uptime_s+'s';let pw=d.power||{};let tv=(d.lan||{}).tv||{};$('tvp').textContent=pw.charging?('CHARGING '+(pw.source||'')):'NOT CHARGING';$('tvp').className='v '+(pw.charging?'ok':'bad');$('tvd').textContent='TV '+(tv.online?'online':'offline')+' '+tv.ip+' · '+(pw.inference||'');$('wific').textContent=d.wifi_count+' nets / '+d.bssids_seen_total+' BSSIDs';
   $('motion').textContent='motion events '+d.motion_events;$('out').textContent=JSON.stringify(d,null,1)}
  else{$('lan').textContent='DOWN';$('lan').className='v bad';$('vpn').textContent='CHECK';$('vpn').className='v bad'}
  if(wf.status=='fulfilled')$('wific').textContent=wf.value.count+' networks now';
@@ -979,6 +1047,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/handshake/devices":
                 paired=load_paired()
                 return self.send_body(200,json.dumps({"fingerprint":fingerprint(),"devices":[{"device_id":k,"name":v.get("name"),"paired_at":v.get("paired_at"),"revoked":bool(v.get("revoked"))} for k,v in paired.items()]}))
+            if path in ("/lan","/power","/tv"):
+                return self.send_body(200, json.dumps(lan_state()))
             if path == "/status":
                 with lock:
                     st = {"uptime_s": int(time.time() - state["started"]),
@@ -988,7 +1058,7 @@ class Handler(BaseHTTPRequestHandler):
                           "bssids_seen_total": len(state["wifi_seen"])}
                 evs=sec_events(100)
                 st.update({"version":SERVER_VERSION,"security":{"unacked":sum(1 for e in evs if not e.get("acked")),"lockdown":load_security()["lockdown"],"tv_adb_open":sec_state["tv_adb"],"verde_adb_tcp":sec_state["verde_adb"],"allowlist_name":load_security()["allowlist"].get("name")},"ip": lan_ip(), "port": PORT, "battery": battery(),
-                           "camera": {"source":"VerdeCam","online":cam_state["online"],"frame_age_s":cam_state["frame_age_s"],"restarts":cam_state["restarts"],"snapshot_url":"/camera/snapshot","stream_url":"/camera/stream"}})
+                           "power": power_state(), "lan": lan_state(), "camera": {"source":"VerdeCam","online":cam_state["online"],"frame_age_s":cam_state["frame_age_s"],"restarts":cam_state["restarts"],"snapshot_url":"/camera/snapshot","stream_url":"/camera/stream"}})
                 return self.send_body(200, json.dumps(st))
             return self.send_body(404, json.dumps({"error": "not found"}))
         except Exception as e:
@@ -1004,6 +1074,7 @@ def main():
     threading.Thread(target=security_loop, daemon=True).start()
     threading.Thread(target=pair_flag_loop, daemon=True).start()
     threading.Thread(target=cam_watchdog_loop, daemon=True).start()
+    threading.Thread(target=power_loop, daemon=True).start()
     log_event("start", "port %d ip %s" % (PORT, lan_ip()))
     print("oldphone-node http://%s:%d/  (token required)" % (lan_ip(), PORT))
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

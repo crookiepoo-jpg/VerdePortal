@@ -447,6 +447,13 @@ fun Portal(pairToken: MutableState<String?>) {
                 CardBox("BATTERY", bat?.optInt("percentage", -1)?.let { if (it >= 0) "$it%" else "—" } ?: "—", bat?.optString("status", "") ?: "", Modifier.weight(1f))
                 CardBox("WI-FI SIGNALS", ui.wifi?.optInt("count", 0)?.toString() ?: "—", "BSSIDs seen ${st?.optInt("bssids_seen_total", 0) ?: 0}", Modifier.weight(1f))
             }
+            val pw = st?.optJSONObject("power"); val lanTv = st?.optJSONObject("lan")?.optJSONObject("tv")
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                CardBox("TV POWER / CHARGING", if (pw?.optBoolean("charging") == true) "CHARGING " + pw.optString("source").uppercase() else if (pw == null) "—" else "NOT CHARGING",
+                    (pw?.optString("inference") ?: "verde on TV USB"), Modifier.weight(1f))
+                CardBox("TV / LAN", if (lanTv?.optBoolean("online") == true) "TV ONLINE" else if (lanTv == null) "—" else "TV OFFLINE",
+                    "BeyondTV5 " + (lanTv?.optString("ip") ?: "192.168.4.23") + if (lanTv?.optBoolean("adb_open") == true) " · ADB OPEN" else " · TV Agent", Modifier.weight(1f))
+            }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 CardBox("MOTION", st?.optInt("motion_events", 0)?.toString() ?: "—", "events", Modifier.weight(1f))
                 CardBox("UPTIME", st?.optLong("uptime_s", 0)?.let { "${it / 3600}h ${(it % 3600) / 60}m" } ?: "—", "node", Modifier.weight(1f))
