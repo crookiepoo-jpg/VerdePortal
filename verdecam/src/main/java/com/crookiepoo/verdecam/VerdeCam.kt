@@ -20,7 +20,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
 
 /** VerdeCam: camera app on verde. Binds 127.0.0.1:8081 ONLY — the node proxies
- *  /camera/* to it after Samsung session+allowlist auth, so the camera is never
+ *  /camera/ endpoints to it after Samsung session+allowlist auth, so the camera is never
  *  directly reachable from LAN/tailnet. Self-healing: START_STICKY foreground
  *  service, camera reopen on error/disconnect/stale frame, HTTP server restart
  *  loop, boot receiver, node watchdog relaunches this activity if health fails. */
