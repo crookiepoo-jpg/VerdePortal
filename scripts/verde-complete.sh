@@ -36,6 +36,55 @@ die()  { printf '\n\033[1;31mFAILED at step: %s\033[0m\n  %s\n  Fix that, then r
 clear_clip() { command -v termux-clipboard-set >/dev/null 2>&1 && printf '' | termux-clipboard-set 2>/dev/null; return 0; }
 pause() { printf '\n>>> %s\n>>> Press Enter when done... ' "$1"; read -r _ || true; }
 
+# ---------- verde Termux driving (v1.3.1: NEVER semicolons in ADB typing) ----------
+# Root cause of v1.3.0 failure: 'tmux kill...; pkill...; pkill...' typed via ADB input text
+# was split by verde /system/bin/sh on ';' - kills failed in sh, old server kept running.
+# Rule: ONE command per vtype call, no shell metacharacters, Termux focus verified first.
+vtype() {
+  case "$1" in *';'*|*'&'*|*'|'*|*'`'*) die "internal error: refusing to ADB-type shell metacharacters: $1";; esac
+  adb -s "$VERDE_LAN:5555" shell input text "$1"
+  adb -s "$VERDE_LAN:5555" shell input keyevent 66
+  sleep "${2:-1}"
+}
+focus_termux() {
+  local i foc
+  adb -s "$VERDE_LAN:5555" shell input keyevent 224 >/dev/null 2>&1  # wake screen
+  for i in 1 2 3; do
+    adb -s "$VERDE_LAN:5555" shell monkey -p com.termux -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
+    sleep 2
+    foc=$(adb -s "$VERDE_LAN:5555" shell dumpsys window windows 2>/dev/null | grep -iE 'mCurrentFocus|mFocusedApp' | head -2)
+    case "$foc" in *com.termux*) ok "verde Termux foreground verified (dumpsys focus)"; return 0;; esac
+    foc=$(adb -s "$VERDE_LAN:5555" shell dumpsys activity activities 2>/dev/null | grep -iE 'topResumedActivity|mResumedActivity' | head -2)
+    case "$foc" in *com.termux*) ok "verde Termux foreground verified (dumpsys activity)"; return 0;; esac
+  done
+  printf '\n\033[1;31m============================================================\033[0m\n'
+  printf '\033[1;31m  VERDE TERMUX NOT FOREGROUND - typing would go to wrong app\033[0m\n'
+  printf '\033[1;31m  On VERDE, open Termux, then run EACH line separately:\033[0m\n\n'
+  printf '      pkill -f node_server.py\n\n'
+  printf '      tmux new -d -s oldnode bash ~/oldphone-node/start-node.sh\n\n'
+  printf '\033[1;31m  Then rerun this script on the Samsung.\033[0m\n'
+  printf '\033[1;31m============================================================\033[0m\n'
+  die "verde Termux not foreground after 3 tries (unlock verde, open Termux, rerun) - refusing to type into the wrong shell"
+}
+restart_node() {
+  focus_termux
+  adb -s "$VERDE_LAN:5555" shell input keycombination 113 31; sleep 1  # Ctrl-C any foreground node/menu
+  vtype 'tmux%skill-session%s-t%soldnode' 1
+  vtype 'pkill%s-f%s[s]tart-node.sh' 1
+  vtype 'pkill%s-f%s[n]ode_server.py' 2
+  vtype 'tmux%snew%s-d%s-s%soldnode%sbash%s~/oldphone-node/start-node.sh' 3
+}
+wait_version() {
+  local i v=""
+  for i in $(seq 1 15); do
+    v=$(curl -s -m 4 "http://$VERDE_LAN:$PORT/version" 2>/dev/null)
+    case "$v" in *"\"version\": \"$ZIPVER\""*|*"\"version\":\"$ZIPVER\""*)
+      ok "NEW server v$ZIPVER verified live on verde: $v"; return 0;; esac
+    sleep 2
+  done
+  die "OLD SERVER STILL RUNNING on verde: /version returned '${v:-empty}', expected v$ZIPVER. Restart did not land in Termux. On verde Termux run EACH line separately:  pkill -f node_server.py   THEN   tmux new -d -s oldnode bash ~/oldphone-node/start-node.sh   THEN rerun this script."
+}
+
 # ---------- pure helpers (self-tested) ----------
 version_ge() { # version_ge A B -> true if A >= B (dotted numeric)
   local a="$1" b="$2" i x y
@@ -212,18 +261,18 @@ adb -s "$VERDE_LAN:5555" push "$REPO/scripts/start-node.sh" /sdcard/Download/sta
 adb -s "$VERDE_LAN:5555" push "$REPO/scripts/approve-now.sh" /sdcard/Download/approve-now.sh >/dev/null || die "push approve-now.sh failed"
 adb -s "$VERDE_LAN:5555" push "$HOME/.verde-new-token.tmp" /sdcard/Download/.verde-new-token.tmp >/dev/null || die "push token tmp failed"
 adb -s "$VERDE_LAN:5555" push "$HOME/.verde-apply.py" /sdcard/Download/.verde-apply.py >/dev/null || die "push helper failed"
-rm -f "$HOME/.verde-new-token.tmp" "$HOME/.verde-apply.py"
+rm -f "$HOME/.verde-new-token.tmp"; chmod 600 "$HOME/.verde-apply.py"  # helper kept (no token in it) for re-sync
 ok "server + helper pushed to verde (token in shared storage only until helper runs, then deleted)"
 
-# Drive verde Termux by ADB typing (RUN_COMMAND is blocked by Android; this is the proven route)
-vtype() { adb -s "$VERDE_LAN:5555" shell input text "$1"; adb -s "$VERDE_LAN:5555" shell input keyevent 66; sleep "${2:-1}"; }
-adb -s "$VERDE_LAN:5555" shell monkey -p com.termux -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; sleep 2
+# Drive verde Termux by ADB typing (RUN_COMMAND blocked by Android). Focus verified,
+# ONE command per typing, NO semicolons (v1.3.0 bug: sh split them, old server survived).
+focus_termux
 adb -s "$VERDE_LAN:5555" shell input keycombination 113 31; sleep 1   # Ctrl-C any foreground node/menu
 vtype 'cp%s~/storage/downloads/node_server.py%s~/storage/downloads/start-node.sh%s~/storage/downloads/approve-now.sh%s~/oldphone-node/' 1
 vtype "python3%s~/storage/downloads/.verde-apply.py%s$SAMSUNG_LAN%s$SAMSUNG_TAIL" 2
-vtype 'tmux%skill-session%s-t%soldnode;%spkill%s-f%s[s]tart-node.sh;%spkill%s-f%s[n]ode_server.py' 2
-vtype 'tmux%snew%s-d%s-s%soldnode%sbash%s~/oldphone-node/start-node.sh' 5
-ok "verde node restarted in tmux with new token + Samsung allowlist ($SAMSUNG_LAN + $SAMSUNG_TAIL)"
+restart_node
+wait_version
+ok "verde node restarted in tmux, NEW server v$ZIPVER, token + Samsung allowlist ($SAMSUNG_LAN + $SAMSUNG_TAIL)"
 
 # ---------- 5. Health LAN + tailnet ----------
 step "5/10 Verify node health (LAN + tailnet)"
@@ -235,6 +284,31 @@ for i in 1 2 3 4 5 6; do
 done
 case "${L:-}" in *'"ok"'*) ok "LAN health $L";; *) die "LAN health failed: '${L:-empty}' - verde Termux: tail ~/oldphone-node/node.log";; esac
 case "${T:-}" in *'"ok"'*) ok "tailnet health $T";; *) die "tailnet health failed: '${T:-empty}' - Tailscale ON on both phones? verde online in tailnet?";; esac
+
+# ---------- 5b. Token sync: authenticated /status MUST be 200 ----------
+step "5b/10 Token sync verify (authenticated /status must be 200)"
+check_token_sync() {
+  TS_OUT=$(curl -s -m 5 -w '\n%{http_code}' -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_LAN:$PORT/status" 2>/dev/null)
+  TS_CODE=$(printf %s "$TS_OUT" | tail -1)
+  [ "$TS_CODE" = 200 ] || return 1
+  case "$TS_OUT" in *'"security"'*) return 0;; *) return 1;; esac
+}
+if check_token_sync; then
+  ok "token in sync: authenticated /status 200 from Samsung"
+else
+  warn "authenticated /status = HTTP ${TS_CODE:-none} body '${TS_OUT:-empty}' - re-syncing token both sides (never printed) and restarting once..."
+  printf %s "$NODE_TOKEN" > "$HOME/.verde-new-token.tmp"; chmod 600 "$HOME/.verde-new-token.tmp"
+  adb -s "$VERDE_LAN:5555" push "$HOME/.verde-new-token.tmp" /sdcard/Download/.verde-new-token.tmp >/dev/null || die "token re-sync push failed"
+  adb -s "$VERDE_LAN:5555" push "$HOME/.verde-apply.py" /sdcard/Download/.verde-apply.py >/dev/null || die "helper re-push failed"
+  rm -f "$HOME/.verde-new-token.tmp"
+  focus_termux
+  adb -s "$VERDE_LAN:5555" shell input keycombination 113 31; sleep 1
+  vtype "python3%s~/storage/downloads/.verde-apply.py%s$SAMSUNG_LAN%s$SAMSUNG_TAIL" 2
+  restart_node
+  wait_version
+  check_token_sync || die "token sync STILL failing after re-sync: HTTP ${TS_CODE:-none} body '${TS_OUT:-empty}'. Verde Termux: check ~/.node.env exists (do NOT cat it / screenshot it), tail ~/oldphone-node/node.log, then rerun."
+  ok "token re-synced: authenticated /status 200 from Samsung"
+fi
 
 # ---------- 6. Approve endpoint must be 200 from Samsung (the 401 fix) ----------
 step "6/10 Approve endpoint from Samsung (was 401, must be 200)"
@@ -252,8 +326,8 @@ LC=$(code "http://$VERDE_LAN:$PORT/approve")
 
 # ---------- 6b. Simulated pending -> ADB approve -> handshake (proves approval path) ----------
 step "6b/10 Simulated pair test (pending -> ADB auto-approve -> handshake -> revoke)"
-if command -v openssl >/dev/null 2>&1; then
-  SIMOUT=$(NODE_TOKEN="$NODE_TOKEN" VERDE_LAN="$VERDE_LAN" PORT="$PORT" python3 - <<'PYEOF'
+command -v openssl >/dev/null 2>&1 || die "openssl missing (pkg install openssl) - simulated pair test is mandatory, not skipping"
+if SIMOUT=$(NODE_TOKEN="$NODE_TOKEN" VERDE_LAN="$VERDE_LAN" PORT="$PORT" python3 - <<'PYEOF'
 import base64, json, os, subprocess, tempfile, urllib.request, uuid
 tok=os.environ["NODE_TOKEN"]; base="http://%s:%s"%(os.environ["VERDE_LAN"],os.environ["PORT"])
 def req(method,path,body=None,headers=None):
@@ -290,18 +364,20 @@ with tempfile.TemporaryDirectory() as td:
     assert code==200,("revoke",code,res)
 print("SIM_PAIR_OK")
 PYEOF
-) && case "$SIMOUT" in
+); then
+  case "$SIMOUT" in
     *SIM_PAIR_OK*) ok "simulated pending -> ADB approve -> handshake -> revoke ALL PASS (approval path proven)";;
-    *SKIP*) warn "simulated pair test skipped: $SIMOUT";;
-    *) warn "simulated pair test output: $SIMOUT";;
-  esac || warn "simulated pair test failed (real Pair tap + verde APPROVE still available)"
+    *SKIP*) die "simulated pair test blocked: $SIMOUT - approve/deny that request on verde (or wait 5 min expiry), then rerun. Not proceeding on an unproven approval path.";;
+    *) die "simulated pair test did not pass: $SIMOUT";;
+  esac
 else
-  warn "openssl missing (pkg install openssl) - simulated pair test skipped"
+  die "simulated pair test FAILED: $SIMOUT - approval path is broken, do not proceed. Check /version is v$ZIPVER and token sync step passed, then rerun."
 fi
 
 # ---------- 7. Already paired? ----------
 step "7/10 Pairing state"
-auth_get() { curl -s -m 5 -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_TAIL:$PORT$1" 2>/dev/null; }
+auth_get() { curl -s -m 5 -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_LAN:$PORT$1" 2>/dev/null; }
+auth_get_tail() { curl -s -m 5 -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_TAIL:$PORT$1" 2>/dev/null; }
 paired_count() { auth_get /handshake/devices | python3 -c 'import json,sys
 try: d=json.load(sys.stdin); print(sum(1 for x in d.get("devices",[]) if not x.get("revoked")))
 except Exception: print(0)' 2>/dev/null; }
@@ -354,7 +430,10 @@ fi
 # ---------- 9. Verify handshake/status/security + intrusion denied ----------
 step "9/10 Verify status, security, intrusion denied"
 ST=$(auth_get /status)
-case "$ST" in *'"security"'*) ok "status OK: $(printf %s "$ST" | head -c 220)";; *) die "authenticated /status failed: '${ST:-empty}'";; esac
+case "$ST" in *'"security"'*) ok "status OK (LAN): $(printf %s "$ST" | head -c 220)";; *) die "authenticated /status failed: '${ST:-empty}'";; esac
+case "$ST" in *"\"version\": \"$ZIPVER\""*|*"\"version\":\"$ZIPVER\""*) ok "server version in /status = v$ZIPVER";; *) die "/status version mismatch (old server?): $(printf %s "$ST" | head -c 200)";; esac
+STT=$(auth_get_tail /status)
+case "$STT" in *'"security"'*) ok "status OK (tailnet) - Samsung auto-login route verified";; *) die "authenticated /status via tailnet failed: '${STT:-empty}' - Tailscale ON? Samsung tailnet $SAMSUNG_TAIL allowlisted?";; esac
 SE=$(auth_get /security/events)
 case "$SE" in *'"unacked"'*) ok "security events OK: $(printf %s "$SE" | head -c 160)";; *) die "/security/events failed: '${SE:-empty}'";; esac
 AL=$(auth_get /security/allowlist)
@@ -367,9 +446,13 @@ UC2=$(code "http://$VERDE_TAIL:$PORT/snapshot")
 if adb connect "$TV_IP:5555" >/dev/null 2>&1 && adb -s "$TV_IP:5555" shell echo TV_OK 2>/dev/null | grep -q TV_OK; then
   TVOUT=$(adb -s "$TV_IP:5555" shell "curl -s -m 4 -o /dev/null -w %{http_code} http://$VERDE_LAN:$PORT/approve 2>/dev/null || wget -qO- http://$VERDE_LAN:$PORT/approve 2>/dev/null | head -c 60" 2>/dev/null | tr -d '\r')
   case "$TVOUT" in
-    403*|*Only\ verde*) ok "unknown device (TV $TV_IP) approve attempt DENIED (403) - intrusion alert expected in app";;
+    403*|*Only\ verde*)
+      ok "unknown device (TV $TV_IP) approve attempt DENIED (403)"
+      sleep 1; SE2=$(auth_get /security/events)
+      case "$SE2" in *approve_page_unknown*"$TV_IP"*) ok "intrusion event recorded for TV probe (approve_page_unknown $TV_IP) - alert in app Intrusion Center";;
+        *) die "TV probe denied but NO intrusion event recorded - intrusion detection broken: $(printf %s "$SE2" | head -c 200)";; esac;;
     "") warn "TV has no curl/wget for unknown-device test - skipped (unauth 401 tests above still passed)";;
-    *) warn "TV approve test returned: $TVOUT (expected 403)";;
+    *) die "INTRUSION FAILURE: TV (unknown device) approve test returned '$TVOUT', expected 403. Samsung-only enforcement broken - do not use until fixed.";;
   esac
 else
   warn "TV ADB not reachable - unknown-device test skipped (unauth 401 tests above still passed)"

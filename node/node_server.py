@@ -10,6 +10,7 @@ BASE = os.path.join(HOME, "oldphone-node")
 EVENTS = os.path.join(BASE, "events.log")
 SNAP = os.path.join(BASE, "snapshot.jpg")
 PORT = int(os.environ.get("NODE_PORT", "8788"))
+SERVER_VERSION = "1.3.1"  # master script verifies this after restart; old server = fail loud
 TOKEN = os.environ.get("NODE_TOKEN", "")
 ALERT_URL = os.environ.get("ALERT_URL", "http://192.168.4.28:8787/tv-event")  # main Samsung receiver
 MOCK = os.environ.get("NODE_MOCK", "") == "1"
@@ -665,7 +666,7 @@ class Handler(BaseHTTPRequestHandler):
             learn_ip(self.client_ip(),dev)
             sid=secrets.token_urlsafe(32)
             with lock: sessions[sid]={"exp":time.time()+SESSION_TTL,"device":dev}
-            body=json.dumps({"ok":True,"server_id":server_id(),"fingerprint":fingerprint(),"device_id":dev,"paired":True})
+            body=json.dumps({"ok":True,"server_id":server_id(),"fingerprint":fingerprint(),"device_id":dev,"paired":True,"version":SERVER_VERSION})
             self.send_response(200); self.send_header("Content-Type","application/json")
             self.send_header("Set-Cookie","node_session=%s; HttpOnly; SameSite=Lax; Path=/; Max-Age=%d"%(sid,SESSION_TTL))
             self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body.encode()); return
@@ -707,7 +708,7 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 for k in [k for k,v in nonces.items() if v<time.time()]: nonces.pop(k,None)
                 nonces[nonce]=time.time()+120
-            return self.send_body(200,json.dumps({"server_id":server_id(),"fingerprint":fingerprint(),"nonce":nonce,"expires_in":120}))
+            return self.send_body(200,json.dumps({"server_id":server_id(),"fingerprint":fingerprint(),"nonce":nonce,"expires_in":120,"version":SERVER_VERSION}))
         if path in ("/approve/status","/approve/state"):
             if not allowed_ip(self.client_ip()):
                 return self.send_body(403,json.dumps({"error":"only verde / the Samsung"}))
@@ -746,8 +747,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_body(200,json.dumps({"status":"none"}))
             return self.send_body(200,json.dumps({"status":pp["status"],"request_id":pp["request_id"],"via":pp.get("via",""),
                 "expires_in":max(0,int(pp["expires"]-time.time())),"fingerprint":fingerprint(),"server_id":server_id()}))
+        if path == "/version":
+            if not allowed_ip(self.client_ip()):
+                intrusion("version_probe_unknown","high",self.client_ip(),"Version probed from non-Samsung device - DENIED")
+                return self.send_body(403,json.dumps({"error":"only verde / the Samsung"}))
+            return self.send_body(200, json.dumps({"ok":True,"version":SERVER_VERSION,"port":PORT,"fingerprint":fingerprint()}))
         if path == "/health":
-            return self.send_body(200, json.dumps({"ok": True, "port": PORT}))
+            return self.send_body(200, json.dumps({"ok": True, "port": PORT, "version": SERVER_VERSION}))
         if path == "/login":
             if self.authed(q):
                 self.send_response(303); self.send_header("Location", "/")
@@ -812,7 +818,7 @@ class Handler(BaseHTTPRequestHandler):
                           "wifi_count": len(state["wifi"]),
                           "bssids_seen_total": len(state["wifi_seen"])}
                 evs=sec_events(100)
-                st.update({"security":{"unacked":sum(1 for e in evs if not e.get("acked")),"lockdown":load_security()["lockdown"],"tv_adb_open":sec_state["tv_adb"],"verde_adb_tcp":sec_state["verde_adb"],"allowlist_name":load_security()["allowlist"].get("name")},"ip": lan_ip(), "port": PORT, "battery": battery(),
+                st.update({"version":SERVER_VERSION,"security":{"unacked":sum(1 for e in evs if not e.get("acked")),"lockdown":load_security()["lockdown"],"tv_adb_open":sec_state["tv_adb"],"verde_adb_tcp":sec_state["verde_adb"],"allowlist_name":load_security()["allowlist"].get("name")},"ip": lan_ip(), "port": PORT, "battery": battery(),
                            "ip_webcam_mjpeg": ip_webcam_url(),
                            "snapshot_url": "/snapshot", "stream_note": "snapshot refresh ~1fps; IP Webcam app gives true MJPEG/RTSP if installed"})
                 return self.send_body(200, json.dumps(st))

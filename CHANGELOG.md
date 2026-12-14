@@ -30,3 +30,11 @@
 - App: LAN-first, explicit timeouts everywhere, backoff status poll with visible countdown, handshake retry x3, clear errors — no silent hang.
 - Master script: simulated pending -> ADB approve -> handshake -> revoke test proves approval path before real pairing; old node/watchdog killed reliably on restart.
 - Samsung-only allowlist (LAN 192.168.4.28 + tailnet 100.68.211.98), intrusion alerts/audit, lockdown unchanged.
+
+## v1.3.1 — Restart actually restarts (Samsung-only + intrusion, verified)
+- ROOT CAUSE of "paired then nothing": master/install scripts typed `tmux kill...; pkill...; pkill...` via ADB `input text`; verde's /system/bin/sh split on the semicolons, so the kills ran (and failed) in sh with literal %s — never in Termux. Old server kept running: no /pair/pending (404), token mismatch, /status empty.
+- Fix: ONE command per ADB typing, no semicolons ever (script asserts it); verde Termux brought foreground via monkey and focus verified via dumpsys before typing; never type into sh. Focus failure = fail loud with super-large manual fallback.
+- Server /version endpoint (Samsung-only, unknown = 403 + intrusion event); version also in /health, /status, handshake challenge. Master polls /version after restart and FAILS LOUD if old server still answering.
+- Token sync verified: authenticated /status 200 with Samsung env token; empty/401 triggers one automatic re-sync (push token+helper, restart, re-verify), then fail loud. Token never printed.
+- Simulated pair test must PASS (pending -> ADB approve -> handshake -> revoke) or script fails loud — no more warn-and-continue. Missing openssl also fails loud.
+- Samsung-only + intrusion verified every run: Samsung LAN+tailnet approve 200, unauth security/camera 401, TV (unknown) approve 403 AND intrusion event recorded; security events endpoint authenticated.

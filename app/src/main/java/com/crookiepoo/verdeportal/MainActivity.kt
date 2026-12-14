@@ -188,7 +188,7 @@ fun Portal(pairToken: MutableState<String?>) {
         if (tokenOverride != null) store.saveToken(tokenOverride)
         store.fingerprint = fp; store.paired = true; cookie = ck
         ui = ui.copy(phase = "LIVE", base = base, fingerprint = fp, paired = true,
-            detail = "Mutual handshake verified · ${Endpoints.label(base)}")
+            detail = "Mutual handshake verified · ${Endpoints.label(base)} · server v${hs.optString("version", "?")}")
         return true
     }
 
