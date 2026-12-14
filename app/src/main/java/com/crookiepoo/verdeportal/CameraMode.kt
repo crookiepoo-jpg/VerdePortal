@@ -50,7 +50,7 @@ object CamDetect {
     fun localIps(): List<String> = try {
         NetworkInterface.getNetworkInterfaces().toList().flatMap { it.inetAddresses.toList() }
             .mapNotNull { it.hostAddress }.filter { !it.contains(":") }
-    } catch (e: Exception) { emptyList() }
+    } catch (e: Throwable) { emptyList() }
 
     // Auto-detect: verde old phone = camera; Samsung = viewer. Pref/intent can force.
     fun isCameraDevice(ctx: Context, force: Boolean): Boolean {
@@ -87,9 +87,10 @@ private fun imageToJpeg(img: ImageProxy, quality: Int): Pair<ByteArray, ByteArra
         val out = ByteArrayOutputStream()
         yuv.compressToJpeg(Rect(0, 0, img.width, img.height), quality, out)
         out.toByteArray() to luma
-    } catch (e: Exception) { null }
+    } catch (e: Throwable) { null }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CameraScreen() {
     val ctx = LocalContext.current
@@ -109,9 +110,8 @@ fun CameraScreen() {
     val previewView = remember { PreviewView(ctx) }
     val executor = remember { Executors.newSingleThreadExecutor() }
     DisposableEffect(Unit) { onDispose { executor.shutdown() } }
-    var prevLuma by remember { mutableStateOf<ByteArray?>(null) }
-    var lastFrameAt by remember { mutableLongStateOf(0L) }
-    var lastMotionAlert by remember { mutableLongStateOf(0L) }
+    // Analyzer runs on a background executor: plain volatile fields, never Compose state off-main.
+    val frameGate = remember { object { @Volatile var prevLuma: ByteArray? = null; @Volatile var lastFrameAt = 0L; @Volatile var lastMotionAlert = 0L } }
 
     fun startAll() {
         if (ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
@@ -148,29 +148,29 @@ fun CameraScreen() {
                 analysis.setAnalyzer(executor) { img ->
                   try {
                     val now = System.currentTimeMillis()
-                    if (CamPerf.shouldAccept(now, lastFrameAt, fps)) {
-                        lastFrameAt = now
+                    if (CamPerf.shouldAccept(now, frameGate.lastFrameAt, fps)) {
+                        frameGate.lastFrameAt = now
                         imageToJpeg(img, quality)?.let { (jpeg, luma) ->
-                            val prev = prevLuma
+                            val prev = frameGate.prevLuma
                             if (prev != null) {
                                 val score = Motion.diffScore(prev, luma)
                                 FrameStore.motion = score
-                                if (score > 0.08 && now - lastMotionAlert > 60_000) {
-                                    lastMotionAlert = now; FrameStore.motionEvents++; FrameStore.lastMotion = now
+                                if (score > 0.08 && now - frameGate.lastMotionAlert > 60_000) {
+                                    frameGate.lastMotionAlert = now; FrameStore.motionEvents++; FrameStore.lastMotion = now
                                     FrameStore.log("MOTION", "score %.3f".format(score))
                                 }
                             }
-                            prevLuma = luma
+                            frameGate.prevLuma = luma
                             FrameStore.jpeg = jpeg; FrameStore.ts = now
                         }
                     }
-                  } catch (e: Exception) { FrameStore.log("ERROR", "frame ${e.message}") }
+                  } catch (e: Throwable) { FrameStore.log("ERROR", "frame ${e.message}") }
                   finally { img.close() }
                 }
                 provider.unbindAll()
                 provider.bindToLifecycle(owner, CameraSelector.Builder().requireLensFacing(facing).build(), preview, analysis)
                 status = "LIVE :8789 · ${if (facing == CameraSelector.LENS_FACING_BACK) "rear" else "front"} · q$quality · ${fps}fps"
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 status = "Camera bind failed: ${e.message} — retrying"
                 FrameStore.log("ERROR", "bind ${e.message}")
             }

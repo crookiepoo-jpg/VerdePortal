@@ -1,5 +1,12 @@
 # Changelog
+## v1.8.0 — Server compute offload
+- Verde node (Termux Python, stdlib only) does frame analytics: 16x12 motion grid, frame differencing, scene change, brightness/contrast, sharpness/blur estimate, connected-component motion bounding boxes, timeline + motion event snapshots (pruned 50).
+- VerdeCam serves tiny 128x96 grayscale on localhost only; Portal draws motion boxes, shows verde CPU/load/temp/compute ms, SERVER COMPUTE / COMPUTE BOOST / RAW STREAM toggle. Adaptive compute fps + camera-mode recommendation under load/heat; motion alerts carry snapshot link. Samsung-only.
+
 ## v1.5.0 — Radical simplify: token-login primary, PAIR no-op killed
+## v1.7.2 crash-proof MJPEG
+- Strict bounded MJPEG parser: malformed header/length/JPEG/dimensions rejected, reusable frame buffer, sampled RGB_565 decode, OOM contained, snapshot fallback, no crash loop. Push-all picks newest zip.
+
 - ROOT CAUSE: master token fallback literally opened verdeportal://pair?token=<redacted> (placeholder never substituted), and app depended on fragile RSA pairing/approve. Both removed as primary path.
 - App: CONNECT button always visible/enabled; every tap increments counter, shows phase/detail + elapsed, restart-on-retap. Token priority deep-link > saved-encrypted (commit-persisted) > clipboard auto-read; clipboard cleared after login. Health LAN/tailnet + exact login HTTP code/error shown. DIAGNOSTICS card: app version, endpoint, health/login codes, token state, device id, fingerprint. RSA APPROVE pairing demoted to fallback button.
 - Server: POST /api/login JSON token -> session cookie (Samsung allowlist only, rate-limited, lockdown/unknown/wrong codes, intrusion alerts), GET /api/login/last fresh-session proof for master. Token session is Samsung admin identity for intrusion center.
@@ -73,7 +80,7 @@
 - Portal app + web GUI: TV POWER / CHARGING and TV / LAN cards.
 - `scripts/tv-usb-charge-setup.sh`: one-command setup/verify + standby USB test. Software cannot force a dead TV USB port to supply power.
 
-## v1.7.1 camera latency boost
+## v1.7.2 camera latency boost
 - MJPEG stream in Portal (latest-frame only, no snapshot polling backlog), BOOST 640p/Q55/15fps, BALANCED 960p/Q70/10fps, QUALITY 720p/Q85/5fps toggle.
 - VerdeCam frame-drop throttle, TCP_NODELAY, wake lock, urgent-display thread, AE/AF lock option, fps/latency/mode readout.
 - Honest: no hardware overclock; thermal (>40C) and low-battery auto-throttle protects verde.

@@ -5,6 +5,7 @@ import android.app.*
 import android.content.*
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
 import android.hardware.camera2.*
 import android.media.ImageReader
@@ -26,6 +27,8 @@ import java.util.concurrent.atomic.AtomicReference
  *  loop, boot receiver, node watchdog relaunches this activity if health fails. */
 object CamState {
     val jpeg = AtomicReference<ByteArray?>(null)
+    val gray = AtomicReference<ByteArray?>(null) // 128x96 luma for node server compute
+    @Volatile var grayAt = 0L
     @Volatile var frameAt = 0L
     @Volatile var status = "starting"
     @Volatile var restarts = 0
@@ -98,6 +101,7 @@ class CamService : Service() {
             running = true
             bg.execute { httpLoop() }
             bg.execute { watchdogLoop() }
+            bg.execute { grayLoop() }
             openCamera()
         } else if (CamState.frameAgeS() > 15) reopenCamera("stale on restart intent")
         return START_STICKY
@@ -130,20 +134,23 @@ class CamService : Service() {
                 .maxByOrNull { it.width * it.height } ?: sizes.minByOrNull { it.width * it.height }
             val r = ImageReader.newInstance(size?.width ?: 640, size?.height ?: 480, ImageFormat.JPEG, 2); reader = r
             r.setOnImageAvailableListener({ rd ->
+                var img: android.media.Image? = null
                 try {
-                    val img = rd.acquireLatestImage() ?: return@setOnImageAvailableListener
+                    img = rd.acquireLatestImage() ?: return@setOnImageAvailableListener
                     val now = System.currentTimeMillis()
                     // Latest-frame only, no backlog: drop frames above target fps.
-                    if (lastAccepted != 0L && now - lastAccepted < 1000L / CamState.effectiveFps()) { CamState.dropped++; img.close(); return@setOnImageAvailableListener }
-                    val buf = img.planes[0].buffer; val bytes = ByteArray(buf.remaining()); buf.get(bytes)
-                    img.close()
+                    if (lastAccepted != 0L && now - lastAccepted < 1000L / CamState.effectiveFps()) { CamState.dropped++; return@setOnImageAvailableListener }
+                    val buf = img.planes[0].buffer
+                    if (buf.remaining() !in 1024..1_500_000) { CamState.dropped++; return@setOnImageAvailableListener }
+                    val bytes = ByteArray(buf.remaining()); buf.get(bytes)
                     if (bytes.size > 1000) {
                         val dt = if (lastAccepted==0L) 0 else now-lastAccepted
                         if (dt>0) CamState.fps = CamState.fps*0.7 + (1000.0/dt)*0.3
                         lastAccepted = now; CamState.captured++
                         CamState.jpeg.set(bytes); CamState.frameAt = now; CamState.status = "live ${CamState.mode}" + if(CamState.throttled) " throttled" else ""
                     }
-                } catch (e: Exception) { Log.w("VerdeCam", "frame: ${e.message}") }
+                } catch (e: Throwable) { Log.w("VerdeCam", "frame: ${e.message}") }
+                finally { try { img?.close() } catch (e: Throwable) {} }
             }, handler)
             mgr.openCamera(id, object : CameraDevice.StateCallback() {
                 override fun onOpened(dev: CameraDevice) {
@@ -183,6 +190,38 @@ class CamService : Service() {
         if (reopenPending) return
         reopenPending = true
         handler.postDelayed({ reopenPending = false; if (running) openCamera() }, 3000)
+    }
+
+
+    // Tiny luma feed for node compute: sampled decode of latest JPEG (cheap),
+    // all motion/scene math happens server-side in Termux Python.
+    private fun grayLoop() {
+        var lastFrame = 0L
+        while (running) {
+            try {
+                val jpg = CamState.jpeg.get(); val at = CamState.frameAt
+                if (jpg != null && at != 0L && at != lastFrame) {
+                    lastFrame = at
+                    val opts = BitmapFactory.Options().apply { inSampleSize = 4; inPreferredConfig = android.graphics.Bitmap.Config.RGB_565 }
+                    val bmp = BitmapFactory.decodeByteArray(jpg, 0, jpg.size, opts)
+                    if (bmp != null) {
+                        val w = 128; val h = 96; val out = ByteArray(w * h)
+                        for (y in 0 until h) {
+                            val sy = (y * bmp.height / h).coerceIn(0, bmp.height - 1)
+                            for (x in 0 until w) {
+                                val sx = (x * bmp.width / w).coerceIn(0, bmp.width - 1)
+                                val c = bmp.getPixel(sx, sy)
+                                val lum = (0.299 * android.graphics.Color.red(c) + 0.587 * android.graphics.Color.green(c) + 0.114 * android.graphics.Color.blue(c)).toInt().coerceIn(0,255)
+                                out[y * w + x] = lum.toByte()
+                            }
+                        }
+                        CamState.gray.set(out); CamState.grayAt = at
+                        try { bmp.recycle() } catch (e: Throwable) {}
+                    }
+                }
+            } catch (e: Throwable) { Log.w("VerdeCam", "gray: ${e.message}") }
+            try { Thread.sleep(400) } catch (e: InterruptedException) { return }
+        }
     }
 
     private fun watchdogLoop() {
@@ -225,7 +264,7 @@ class CamService : Service() {
                         .put("mode", CamState.mode).put("fps", Math.round(CamState.fps*10)/10.0).put("target_fps", CamState.effectiveFps())
                         .put("frame_bytes", CamState.jpeg.get()?.size ?: 0).put("dropped", CamState.dropped).put("captured", CamState.captured)
                         .put("temp_c", CamState.tempC).put("throttled", CamState.throttled).put("lock_ae_af", CamState.lockAeAf)
-                        .put("status", CamState.status).put("restarts", CamState.restarts).toString()
+                        .put("status", CamState.status).put("restarts", CamState.restarts).put("gray_age_ms", if(CamState.grayAt==0L)-1 else System.currentTimeMillis()-CamState.grayAt).put("gray_w",128).put("gray_h",96).toString()
                     respond(out, 200, "application/json", body.toByteArray())
                 }
                 path.startsWith("/mode") -> {
@@ -234,6 +273,14 @@ class CamService : Service() {
                     if (path.contains("lock=1")) { CamState.lockAeAf=true; reopenCamera("ae/af lock") }
                     if (path.contains("lock=0")) { CamState.lockAeAf=false; reopenCamera("ae/af unlock") }
                     respond(out, 200, "application/json", org.json.JSONObject().put("ok",true).put("mode",CamState.mode).put("target_fps",CamState.effectiveFps()).put("lock_ae_af",CamState.lockAeAf).toString().toByteArray())
+                }
+                path.startsWith("/gray") -> {
+                    val g = CamState.gray.get()
+                    if (g == null) respond(out, 503, "application/json", org.json.JSONObject().put("error", "no gray frame yet").toString().toByteArray())
+                    else {
+                        out.write("HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${g.size}\r\nX-Gray-Width: 128\r\nX-Gray-Height: 96\r\nX-Frame-Ts: ${CamState.grayAt}\r\nCache-Control: no-store\r\n\r\n".toByteArray())
+                        out.write(g); out.flush()
+                    }
                 }
                 path.startsWith("/snapshot") -> {
                     val jpg = CamState.jpeg.get()
@@ -255,8 +302,8 @@ class CamService : Service() {
                 }
                 else -> respond(out, 404, "application/json", """{"error":"not found"}""".toByteArray())
             }
-        } catch (e: Exception) { /* client went away */ }
-        finally { try { sock.close() } catch (e: Exception) {} }
+        } catch (e: Throwable) { /* client went away */ }
+        finally { try { sock.close() } catch (e: Throwable) {} }
     }
 
     private fun respond(out: OutputStream, code: Int, ctype: String, body: ByteArray) {

@@ -10,7 +10,7 @@ BASE = os.path.join(HOME, "oldphone-node")
 EVENTS = os.path.join(BASE, "events.log")
 SNAP = os.path.join(BASE, "snapshot.jpg")
 PORT = int(os.environ.get("NODE_PORT", "8788"))
-SERVER_VERSION = "1.7.1"  # master script verifies this after restart; old server = fail loud
+SERVER_VERSION = "1.8.0"  # master script verifies this after restart; old server = fail loud
 TOKEN = os.environ.get("NODE_TOKEN", "")
 ALERT_URL = os.environ.get("ALERT_URL", "http://192.168.4.28:8787/tv-event")  # main Samsung receiver
 MOCK = os.environ.get("NODE_MOCK", "") == "1"
@@ -353,13 +353,12 @@ def log_event(kind, detail):
     except OSError: pass
     return line
 
-def alert(title, detail):
-    # threaded: a dead Samsung receiver must never stall pair/approve responses
-    threading.Thread(target=_alert_send,args=(title,detail),daemon=True).start()
-def _alert_send(title, detail):
+def alert(title, detail, snapshot_url=None):
+    threading.Thread(target=_alert_send,args=(title,detail,snapshot_url),daemon=True).start()
+def _alert_send(title, detail, snapshot_url=None):
     if not ALERT_URL: return
     body = json.dumps({"device": "OldPhoneNode", "type": "node_alert",
-                       "title": title, "detail": detail, "ts": int(time.time())}).encode()
+                       "title": title, "detail": detail, "ts": int(time.time()), "snapshot_url": snapshot_url}).encode()
     try:
         req = urllib.request.Request(ALERT_URL, data=body,
                                      headers={"Content-Type": "application/json"})
@@ -409,6 +408,185 @@ def take_snapshot(camera="0"):
             alert("Motion (snapshot diff)", "size ratio %.2f" % ratio)
     return data
 
+
+# --- v1.8 server compute offload: pure-stdlib frame analytics on verde node ---
+# VerdeCam serves a tiny 128x96 grayscale frame on localhost; ALL motion/scene
+# math runs here in Termux Python so Samsung only draws boxes. No numpy/cv2.
+COMPUTE_FILE=os.path.join(BASE,"compute.json"); MOTION_DIR=os.path.join(BASE,"motion_events")
+compute_lock=threading.Lock()
+compute_state={"mode":"server","enabled":True,"ts":0,"frame_ts":0,"width":0,"height":0,
+ "brightness":None,"contrast":None,"sharpness":None,"scene_change":0.0,"motion_score":0.0,
+ "motion":False,"boxes":[],"grid":[],"grid_w":16,"grid_h":12,"timeline":[],"events":[],
+ "cpu_percent":None,"load1":None,"temp_c":None,"compute_ms":None,"effective_fps":2.0,
+ "recommended_camera_mode":"balanced","throttled":False,"error":None,"frames":0}
+_compute_prev=None; _compute_prev_grid=None; _cpu_prev=None; _last_motion_alert=0; _motion_streak=0
+def _compute_load():
+    try:
+        d=json.load(open(COMPUTE_FILE)); m=str(d.get("mode","server")).lower()
+        if m in ("server","boost","raw"):
+            compute_state["mode"]=m; compute_state["enabled"]=m!="raw"
+    except Exception: pass
+def _compute_save():
+    try:
+        os.makedirs(BASE,exist_ok=True); tmp=COMPUTE_FILE+".tmp"
+        json.dump({"mode":compute_state["mode"]},open(tmp,"w")); os.replace(tmp,COMPUTE_FILE)
+    except OSError: pass
+_compute_load()
+def _clamp01(v): return max(0.0,min(1.0,float(v)))
+def process_gray(data,w,h,prev=None,prev_grid=None):
+    """Pure function (mock-tested): grid motion, blobs, brightness, sharpness."""
+    if not data or w<16 or h<16 or len(data)<w*h: raise ValueError("bad gray frame")
+    data=data[:w*h]; gw,gh=16,12; cw,ch=w//gw,h//gh
+    grid=[]; total=0; total2=0
+    for gy in range(gh):
+        row=[]
+        for gx in range(gw):
+            acc=0; n=0
+            for y in range(gy*ch,(gy+1)*ch,2):
+                base=y*w+gx*cw
+                for x in range(0,cw,2):
+                    v=data[base+x]; acc+=v; total+=v; total2+=v*v; n+=1
+            row.append(acc/max(1,n))
+        grid.append(row)
+    sampled=sum(len(r) for r in grid)*((cw+1)//2)*((ch+1)//2)
+    mean=total/max(1,sampled); var=max(0.0,total2/max(1,sampled)-mean*mean)
+    # sharpness: mean abs horizontal gradient, sampled; blur -> near 0
+    grad=0; gn=0
+    for y in range(0,h,4):
+        base=y*w
+        for x in range(0,w-4,4): grad+=abs(data[base+x+4]-data[base+x]); gn+=1
+    sharp=grad/max(1,gn)
+    diffs=[[0.0]*gw for _ in range(gh)]; active=[[False]*gw for _ in range(gh)]
+    scene=0.0; motion_cells=0
+    if prev_grid:
+        vals=[]
+        for gy in range(gh):
+            for gx in range(gw):
+                d=abs(grid[gy][gx]-prev_grid[gy][gx]); diffs[gy][gx]=d; vals.append(d)
+        scene=sum(vals)/len(vals)
+        # adaptive threshold: global light change raises bar, local mover still pops
+        thr=max(14.0,scene*2.2)
+        for gy in range(gh):
+            for gx in range(gw):
+                if diffs[gy][gx]>=thr: active[gy][gx]=True; motion_cells+=1
+    # connected components on active grid -> object-ish bounding boxes
+    seen=[[False]*gw for _ in range(gh)]; boxes=[]
+    for gy in range(gh):
+        for gx in range(gw):
+            if not active[gy][gx] or seen[gy][gx]: continue
+            stack=[(gx,gy)]; seen[gy][gx]=True; cells=[]
+            while stack:
+                cx,cy=stack.pop(); cells.append((cx,cy))
+                for dx,dy in ((1,0),(-1,0),(0,1),(0,-1)):
+                    nx,ny=cx+dx,cy+dy
+                    if 0<=nx<gw and 0<=ny<gh and active[ny][nx] and not seen[ny][nx]:
+                        seen[ny][nx]=True; stack.append((nx,ny))
+            if len(cells)<2: continue
+            xs=[c[0] for c in cells]; ys=[c[1] for c in cells]
+            peak=max(diffs[y][x] for x,y in cells)
+            boxes.append({"x":round(min(xs)/gw,3),"y":round(min(ys)/gh,3),
+              "w":round((max(xs)-min(xs)+1)/gw,3),"h":round((max(ys)-min(ys)+1)/gh,3),
+              "cx":round((sum(xs)/len(xs)+0.5)/gw,3),"cy":round((sum(ys)/len(ys)+0.5)/gh,3),
+              "cells":len(cells),"confidence":round(_clamp01(peak/70.0),2)})
+    boxes.sort(key=lambda b:-b["cells"])
+    score=_clamp01(motion_cells/24.0) if prev_grid else 0.0
+    return {"grid":[[round(v,1) for v in r] for r in grid],"diff_grid":[[round(v,1) for v in r] for r in diffs],
+      "brightness":round(mean,1),"contrast":round(var**0.5,1),"sharpness":round(sharp,2),
+      "scene_change":round(scene,2),"motion_score":round(score,3),"motion":bool(boxes and score>=0.04),
+      "boxes":boxes[:6],"motion_cells":motion_cells}
+def _cpu_load_temp():
+    global _cpu_prev; cpu=None; load=None; temp=None
+    try: load=float(open("/proc/loadavg").read().split()[0])
+    except Exception: pass
+    try:
+        parts=[int(x) for x in open("/proc/stat").readline().split()[1:]]
+        idle=parts[3]+(parts[4] if len(parts)>4 else 0); tot=sum(parts)
+        if _cpu_prev and tot>_cpu_prev[0]:
+            cpu=round(100.0*(1-(idle-_cpu_prev[1])/(tot-_cpu_prev[0])),1)
+        _cpu_prev=(tot,idle)
+    except Exception: pass
+    try:
+        import glob
+        vals=[]
+        for f in glob.glob("/sys/class/thermal/thermal_zone*/temp"):
+            try:
+                v=float(open(f).read().strip()); vals.append(v/1000.0 if v>200 else v)
+            except Exception: pass
+        vals=[v for v in vals if 0<v<120]
+        if vals: temp=round(max(vals),1)
+    except Exception: pass
+    if temp is None: temp=cam_state.get("temp_c")
+    return cpu,load,temp
+def _mock_gray(t):
+    w,h=128,96; data=bytearray([70])*(w*h); x=int(20+((t*18)%70))
+    for yy in range(30,62):
+        for xx in range(x,x+24): data[yy*w+xx]=220
+    return bytes(data),w,h
+def _fetch_gray():
+    if MOCK: return _mock_gray(time.time())
+    code,body,head=cam_fetch_full("/gray",3)
+    if code!=200: raise RuntimeError("VerdeCam /gray HTTP %s"%code)
+    m=re.search(rb"X-Gray-Width:\s*(\d+)",head); n=re.search(rb"X-Gray-Height:\s*(\d+)",head)
+    w=int(m.group(1)) if m else 128; h=int(n.group(1)) if n else 96
+    if len(body)<w*h: raise RuntimeError("short gray frame %d/%d"%(len(body),w*h))
+    return body[:w*h],w,h
+def _save_motion_event(res):
+    eid=time.strftime("%Y%m%d-%H%M%S")+"-"+secrets.token_hex(2); snap=None
+    try:
+        os.makedirs(MOTION_DIR,exist_ok=True); jpg=cam_snapshot() if not MOCK else MOCK_JPEG
+        path=os.path.join(MOTION_DIR,eid+".jpg"); open(path,"wb").write(jpg); snap="/compute/event/"+eid+"/snapshot"
+        files=sorted(os.listdir(MOTION_DIR))
+        for old in files[:-50]:
+            try: os.remove(os.path.join(MOTION_DIR,old))
+            except OSError: pass
+    except Exception as e: log_event("motion_snapshot_fail",str(e))
+    ev={"id":eid,"ts":int(time.time()),"score":res["motion_score"],"boxes":res["boxes"],
+        "brightness":res["brightness"],"sharpness":res["sharpness"],"snapshot_url":snap}
+    with compute_lock:
+        compute_state["events"]=(compute_state["events"]+[ev])[-50:]
+        state["motion_events"]+=1
+    log_event("motion_compute","score %.2f boxes %d %s"%(res["motion_score"],len(res["boxes"]),snap or ""))
+    alert("Motion on verde","Server compute score %.2f, %d box(es). Snapshot in Portal timeline."%(res["motion_score"],len(res["boxes"])),snap)
+    return ev
+def compute_loop():
+    global _compute_prev,_compute_prev_grid,_last_motion_alert,_motion_streak
+    while True:
+        mode=compute_state["mode"]
+        if mode=="raw": time.sleep(1); continue
+        t0=time.time()
+        try:
+            data,w,h=_fetch_gray(); res=process_gray(data,w,h,_compute_prev,_compute_prev_grid)
+            _compute_prev=data; _compute_prev_grid=res["grid"]
+            cpu,load,temp=_cpu_load_temp()
+            base_fps=4.0 if mode=="boost" else 2.0; fps=base_fps; throttled=False
+            if (temp is not None and temp>=44) or (load is not None and load>=3.5): fps=min(fps,1.0); throttled=True
+            elif (temp is not None and temp>=42) or (load is not None and load>=2.5): fps=min(fps,2.0); throttled=fps<base_fps
+            rec="boost" if (load is None or load<1.5) and (temp is None or temp<40) else "balanced"
+            if temp is not None and temp>=43: rec="quality"
+            entry={"ts":int(t0),"motion":res["motion"],"score":res["motion_score"],
+                   "brightness":res["brightness"],"sharpness":res["sharpness"],"scene":res["scene_change"]}
+            with compute_lock:
+                compute_state.update(enabled=True,ts=int(t0),frame_ts=int(t0),width=w,height=h,
+                  brightness=res["brightness"],contrast=res["contrast"],sharpness=res["sharpness"],
+                  scene_change=res["scene_change"],motion_score=res["motion_score"],motion=res["motion"],
+                  boxes=res["boxes"],grid=res["diff_grid"],cpu_percent=cpu,load1=load,temp_c=temp,
+                  compute_ms=round((time.time()-t0)*1000,1),effective_fps=fps,
+                  recommended_camera_mode=rec,throttled=throttled,error=None)
+                compute_state["frames"]+=1
+                compute_state["timeline"]=(compute_state["timeline"]+[entry])[-120:]
+            _motion_streak=_motion_streak+1 if res["motion"] else 0
+            if _motion_streak>=2 and t0-_last_motion_alert>30:
+                _last_motion_alert=t0; _save_motion_event(res)
+            time.sleep(max(0.05,1.0/fps-(time.time()-t0)))
+        except Exception as e:
+            with compute_lock: compute_state.update(error=str(e)[:160],ts=int(time.time()))
+            time.sleep(2)
+def compute_public():
+    with compute_lock:
+        d=dict(compute_state); d["version"]=SERVER_VERSION
+        d["age_s"]=int(time.time()-d["ts"]) if d["ts"] else None
+        return d
+
 # --- v1.4 VerdeCam companion app (localhost only; node proxies after Samsung auth) ---
 CAM_PORT=int(os.environ.get("VERDECAM_PORT","8081")); cam_state={"online":False,"frame_age_s":None,"checked":0,"restarts":0,"last_restart":0,"mode":"balanced","fps":0,"frame_age_ms":None,"throttled":False,"temp_c":None}
 def cam_fetch(path,timeout=4):
@@ -423,6 +601,17 @@ def cam_fetch(path,timeout=4):
     head,_,body=data.partition(b"\r\n\r\n")
     code=int(head.split(b" ")[1]) if b" " in head else 0
     return code,body
+def cam_fetch_full(path,timeout=4):
+    with socket.create_connection(("127.0.0.1",CAM_PORT),timeout=timeout) as sk:
+        sk.sendall(("GET %s HTTP/1.0\r\nHost: localhost\r\n\r\n"%path).encode()); data=b""
+        while True:
+            chunk=sk.recv(65536)
+            if not chunk: break
+            data+=chunk
+            if len(data)>4_000_000: break
+    head,_,body=data.partition(b"\r\n\r\n")
+    code=int(head.split(b" ")[1]) if b" " in head else 0
+    return code,body,head
 def cam_health():
     try:
         code,body=cam_fetch("/health",3); j=json.loads(body) if code==200 else {}
@@ -878,6 +1067,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200); self.send_header("Content-Type","application/json")
             self.send_header("Set-Cookie","node_session=%s; HttpOnly; SameSite=Lax; Path=/; Max-Age=%d"%(sid,SESSION_TTL))
             self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body.encode()); return
+        if u.path == "/compute/mode":
+            if not allowed_ip(self.client_ip()):
+                intrusion("compute_mode_unknown","critical",self.client_ip(),"Compute mode change from non-Samsung - DENIED")
+                return self.send_body(403,json.dumps({"ok":False,"error":"only the Samsung"}))
+            if not self.authed({}): return self.send_body(401,json.dumps({"ok":False,"error":"session required"}))
+            mode=parse_qs(u.query).get("mode",["server"])[0].lower()
+            if mode not in ("server","boost","raw"): return self.send_body(400,json.dumps({"ok":False,"error":"mode server|boost|raw"}))
+            with compute_lock: compute_state["mode"]=mode; compute_state["enabled"]=mode!="raw"
+            _compute_save(); log_event("compute_mode",mode+" by "+self.client_ip())
+            return self.send_body(200,json.dumps({"ok":True,"compute":compute_public()}))
         if u.path == "/camera/mode":
             if not allowed_ip(self.client_ip()):
                 intrusion("camera_mode_unknown","critical",self.client_ip(),"Camera mode change from non-Samsung - DENIED")
@@ -1059,6 +1258,16 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/":
                 return self.send_body(200, PAGE, "text/html; charset=utf-8")
+            if path == "/compute":
+                return self.send_body(200,json.dumps({"ok":True,"compute":compute_public()}))
+            if path == "/compute/timeline":
+                c=compute_public(); return self.send_body(200,json.dumps({"ok":True,"timeline":c["timeline"],"events":c["events"]}))
+            if path.startswith("/compute/event/") and path.endswith("/snapshot"):
+                eid=path.split("/")[3]
+                if not re.fullmatch(r"[A-Za-z0-9-]+",eid): return self.send_body(400,json.dumps({"error":"bad event id"}))
+                fp=os.path.join(MOTION_DIR,eid+".jpg")
+                if not os.path.exists(fp): return self.send_body(404,json.dumps({"error":"event snapshot gone"}))
+                return self.send_body(200,open(fp,"rb").read(),"image/jpeg")
             if path == "/camera/health":
                 ok,j=cam_health()
                 return self.send_body(200,json.dumps({"ok":ok,"source":"VerdeCam" if ok else "offline","frame_age_s":j.get("frame_age_s"),"frame_age_ms":j.get("frame_age_ms"),"mode":j.get("mode"),"fps":j.get("fps"),"target_fps":j.get("target_fps"),"throttled":j.get("throttled"),"temp_c":j.get("temp_c"),"restarts":cam_state["restarts"],"version":SERVER_VERSION}))
@@ -1121,7 +1330,7 @@ class Handler(BaseHTTPRequestHandler):
                           "bssids_seen_total": len(state["wifi_seen"])}
                 evs=sec_events(100)
                 st.update({"version":SERVER_VERSION,"security":{"unacked":sum(1 for e in evs if not e.get("acked")),"lockdown":load_security()["lockdown"],"tv_adb_open":sec_state["tv_adb"],"verde_adb_tcp":sec_state["verde_adb"],"allowlist_name":load_security()["allowlist"].get("name")},"ip": lan_ip(), "port": PORT, "battery": battery(),
-                           "power": power_state(), "lan": lan_state(), "camera": {"source":"VerdeCam","online":cam_state["online"],"frame_age_s":cam_state["frame_age_s"],"frame_age_ms":cam_state.get("frame_age_ms"),"mode":cam_state.get("mode"),"fps":cam_state.get("fps"),"throttled":cam_state.get("throttled"),"temp_c":cam_state.get("temp_c"),"restarts":cam_state["restarts"],"snapshot_url":"/camera/snapshot","stream_url":"/camera/stream","mode_url":"/camera/mode"}})
+                           "power": power_state(), "lan": lan_state(), "camera": {"source":"VerdeCam","online":cam_state["online"],"frame_age_s":cam_state["frame_age_s"],"frame_age_ms":cam_state.get("frame_age_ms"),"mode":cam_state.get("mode"),"fps":cam_state.get("fps"),"throttled":cam_state.get("throttled"),"temp_c":cam_state.get("temp_c"),"restarts":cam_state["restarts"],"snapshot_url":"/camera/snapshot","stream_url":"/camera/stream","mode_url":"/camera/mode"},"compute":{k:v for k,v in compute_public().items() if k not in ("grid","timeline")}})
                 return self.send_body(200, json.dumps(st))
             return self.send_body(404, json.dumps({"error": "not found"}))
         except Exception as e:
@@ -1138,6 +1347,7 @@ def main():
     threading.Thread(target=pair_flag_loop, daemon=True).start()
     threading.Thread(target=cam_watchdog_loop, daemon=True).start()
     threading.Thread(target=power_loop, daemon=True).start()
+    threading.Thread(target=compute_loop, daemon=True).start()
     log_event("start", "port %d ip %s" % (PORT, lan_ip()))
     print("oldphone-node http://%s:%d/  (token required)" % (lan_ip(), PORT))
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

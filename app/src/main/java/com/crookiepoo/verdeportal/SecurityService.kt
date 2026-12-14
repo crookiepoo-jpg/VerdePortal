@@ -36,7 +36,7 @@ class AlertService : Service() {
         try {
             if (Build.VERSION.SDK_INT >= 34) startForeground(41, fg, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
             else startForeground(41, fg)
-        } catch (e: Exception) { /* FGS-from-boot restrictions: poll loop still runs while process lives */ }
+        } catch (e: Throwable) { /* FGS-from-boot restrictions: poll loop still runs while process lives */ }
         if (job?.isActive != true) job = scope.launch { pollLoop(nm, open) }
         return START_STICKY
     }
@@ -68,7 +68,7 @@ class AlertService : Service() {
                     if (r.code == 401 || r.code == 403) { cookie = null; base = null }
                     else if (r.code == 200) {
                         val evs = JSONObject(r.body).optJSONArray("events")
-                        val seen = prefs.getStringSet("seen_intrusions", emptySet())!!.toMutableSet()
+                        val seen = (prefs.getStringSet("seen_intrusions", emptySet()) ?: emptySet()).toMutableSet()
                         if (evs != null) for (i in 0 until evs.length()) {
                             val e = evs.optJSONObject(i) ?: continue
                             val id = e.optString("id"); val sev = e.optString("severity")
@@ -88,7 +88,7 @@ class AlertService : Service() {
                         prefs.edit().putStringSet("seen_intrusions", seen.toList().takeLast(200).toSet()).apply()
                     }
                 }
-            } catch (e: Exception) { }
+            } catch (e: CancellationException) { throw e } catch (e: Throwable) { }
             delay(15000)
         }
     }

@@ -158,12 +158,12 @@ class CamService : Service() {
                 "/stream.mjpg", "/stream" -> stream(out)
                 else -> reply(out, 404, "text/plain", "Not found".toByteArray())
             }
-        } catch (e: Exception) {
-        } finally { try { s.close() } catch (e: Exception) {} }
+        } catch (e: Throwable) {
+        } finally { try { s.close() } catch (e: Throwable) {} }
     }
 
     private fun statusJson(): String = JSONObject()
-        .put("app", "VerdePortalCamera").put("version", "1.7.1").put("running", FrameStore.running)
+        .put("app", "VerdePortalCamera").put("version", "1.8.0").put("running", FrameStore.running)
         .put("frame_age_ms", if (FrameStore.ts == 0L) -1 else System.currentTimeMillis() - FrameStore.ts)
         .put("motion", FrameStore.motion).put("motion_events", FrameStore.motionEvents)
         .put("last_motion", FrameStore.lastMotion).put("clients", FrameStore.clients)
@@ -187,7 +187,7 @@ class CamService : Service() {
                     out.write(j); out.write("\r\n".toByteArray()); out.flush()
                 } else Thread.sleep(12)
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
         } finally { FrameStore.clients-- }
     }
 

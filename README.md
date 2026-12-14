@@ -1,3 +1,7 @@
+## v1.8.0 — Server compute offload
+- Verde node (Termux Python, stdlib only) does frame analytics: 16x12 motion grid, frame differencing, scene change, brightness/contrast, sharpness/blur estimate, connected-component motion bounding boxes, timeline + motion event snapshots (pruned 50).
+- VerdeCam serves tiny 128x96 grayscale on localhost only; Portal draws motion boxes, shows verde CPU/load/temp/compute ms, SERVER COMPUTE / COMPUTE BOOST / RAW STREAM toggle. Adaptive compute fps + camera-mode recommendation under load/heat; motion alerts carry snapshot link. Samsung-only.
+
 # Verde Portal
 
 High-end portal app for the verde old-phone node (VerdeCam camera app + Wi-Fi signals + server).
@@ -87,7 +91,7 @@ and requires a FRESH handshake + VerdeCam health/JPEG before declaring complete.
 VerdeCam binds localhost only; portal proxies camera after Samsung auth.
 No verde browser approve screen anywhere in the flow.
 
-## v1.7.1 camera latency boost
+## v1.7.2 camera latency boost
 - MJPEG stream in Portal (latest-frame only, no snapshot polling backlog), BOOST 640p/Q55/15fps, BALANCED 960p/Q70/10fps, QUALITY 720p/Q85/5fps toggle.
 - VerdeCam frame-drop throttle, TCP_NODELAY, wake lock, urgent-display thread, AE/AF lock option, fps/latency/mode readout.
 - Honest: no hardware overclock; thermal (>40C) and low-battery auto-throttle protects verde.
