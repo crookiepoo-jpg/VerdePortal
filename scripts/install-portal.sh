@@ -57,3 +57,27 @@ echo "Approve page from Samsung LAN (expect 200): $(curl -s -m 4 -o /dev/null -w
 echo "Unauth security check (expect 401): $(curl -s -m 4 -o /dev/null -w '%{http_code}' http://$TAIL:$PORT/security/events)"
 echo "Pending-pair endpoint from Samsung (token auth): $(curl -s -m 4 -H "X-Node-Token: $NODE_TOKEN" http://$LAN:$PORT/pair/pending)"
 echo "Fallbacks if web APPROVE misbehaves: verde-complete.sh auto-approves via ADB; or on verde: bash ~/oldphone-node/approve-now.sh"
+
+# --- v1.4 camera integrated: same Verde Portal APK on verde = camera mode ---
+echo "== Camera mode on verde (same app, auto-detected) =="
+APK=$(find ~/downloads/verde-apk -name '*.apk' 2>/dev/null | head -1)
+if [ -n "$APK" ]; then
+  adb -s $LAN:5555 install -r "$APK" && echo "Verde Portal v1.4 installed on verde (updates in place)"
+else
+  echo "WARN no APK in ~/downloads/verde-apk - ship first (bash ~/ship.sh), camera install skipped"
+fi
+adb -s $LAN:5555 shell pm grant com.crookiepoo.verdeportal android.permission.CAMERA || true
+adb -s $LAN:5555 shell pm grant com.crookiepoo.verdeportal android.permission.POST_NOTIFICATIONS || true
+adb -s $LAN:5555 shell appops set com.crookiepoo.verdeportal CAMERA allow || true
+adb -s $LAN:5555 shell cmd deviceidle whitelist +com.crookiepoo.verdeportal >/dev/null 2>&1 || true
+adb -s $LAN:5555 shell am force-stop com.crookiepoo.verdeportal || true
+adb -s $LAN:5555 shell am start -n com.crookiepoo.verdeportal/.MainActivity --ez cam_mode true --es cam_token "$NODE_TOKEN" >/dev/null
+echo "Camera mode launched on verde (token set, never printed). Tap START CAMERA if not auto-live."
+for i in 1 2 3 4 5 6; do
+  CH=$(curl -s -m 4 http://$LAN:8789/health)
+  case "$CH" in *'"ok":true'*) echo "CAMERA health LAN: $CH"; break;; esac
+  sleep 3
+done
+echo "CAMERA snapshot LAN (expect 200): $(curl -s -m 8 -o /dev/null -w '%{http_code} %{size_download}B' -H "X-Cam-Token: $NODE_TOKEN" http://$LAN:8789/snapshot.jpg)"
+echo "CAMERA health tailnet: $(curl -s -m 10 http://$TAIL:8789/health)"
+echo "Stream: http://$TAIL:8789/stream.mjpg (Samsung only, token header via app)"

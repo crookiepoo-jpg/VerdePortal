@@ -44,3 +44,10 @@
 - Master verde-complete.sh auto-fixes Tailscale: detects Samsung tailnet IP (opens Tailscale app if detection fails), verifies tailnet health + authenticated /status with retries (15s, was one 5s shot), on empty/403 auto re-seeds allowlist via ADB helper + focus-verified restart (no semicolon typing) + re-verifies, then opens Tailscale on Samsung+verde with Always-on guidance and retries. Still failing = fail loud named TAILSCALE STATUS FAILED with HTTP code/body.
 - /status battery cached 60s / 3s timeout (termux-battery-status could block 10s > curl timeout = empty tailnet status).
 - Samsung-only + intrusion preserved: unknown approve/version 403 + intrusion event, unauth security/camera 401.
+
+## v1.4.0
+- Camera integrated into Verde Portal (not separate app): same APK auto-detects verde (Hotpepper/IP) = CAMERA mode, Samsung = viewer.
+- CameraX preview + analysis JPEG, foreground service, MJPEG/snapshot server :8789 Samsung-only allowlist + token, motion frame-diff, intrusion alerts, big START/STOP, switch camera, quality/fps, no mic.
+- Self-healing: camera watchdog frame-stale auto-rebind, server bind retry, viewer auto-reconnect + LAN/tailnet endpoint switch, visible camera status.
+- Node /snapshot proxies camera app :8789 primary, termux-camera fallback.
+- install-portal.sh ADB-installs same APK on verde, grants camera, sets token (never printed), verifies stream health/snapshot.

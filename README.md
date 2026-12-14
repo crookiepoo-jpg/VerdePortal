@@ -75,3 +75,6 @@ Open Verde Portal on the Samsung: it auto-discovers verde (tailnet first) and au
    - On verde Termux: `bash ~/oldphone-node/approve-now.sh`.
 3. App auto-completes RSA handshake + login. Pending state survives node restarts.
 Only the Samsung (allowlisted LAN/tailnet + paired RSA key) can request/approve; unknown attempts are denied + intrusion-alerted.
+
+## Camera (v1.4.0, integrated)
+Same Verde Portal app both phones. Verde auto-detects camera mode (or install script forces it): tap START CAMERA once, then Samsung Portal shows live snapshot; stream http://100.86.112.88:8789/stream.mjpg Samsung-only + token. Watchdog auto-restarts stale camera; viewer auto-reconnects LAN/tailnet. Household: tell everyone camera is in use. No microphone.

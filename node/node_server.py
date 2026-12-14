@@ -10,7 +10,7 @@ BASE = os.path.join(HOME, "oldphone-node")
 EVENTS = os.path.join(BASE, "events.log")
 SNAP = os.path.join(BASE, "snapshot.jpg")
 PORT = int(os.environ.get("NODE_PORT", "8788"))
-SERVER_VERSION = "1.3.2"  # master script verifies this after restart; old server = fail loud
+SERVER_VERSION = "1.4.0"  # master script verifies this after restart; old server = fail loud
 TOKEN = os.environ.get("NODE_TOKEN", "")
 ALERT_URL = os.environ.get("ALERT_URL", "http://192.168.4.28:8787/tv-event")  # main Samsung receiver
 MOCK = os.environ.get("NODE_MOCK", "") == "1"
@@ -355,6 +355,18 @@ def lan_ip():
     except OSError:
         return "127.0.0.1"
 
+def cam_app_snapshot():
+    """Verde Portal camera mode (same app on verde) MJPEG/snapshot server :8789. Primary source."""
+    try:
+        import urllib.request
+        req = urllib.request.Request("http://127.0.0.1:8789/snapshot.jpg",
+                                     headers={"X-Cam-Token": TOKEN})
+        with urllib.request.urlopen(req, timeout=4) as r:
+            data = r.read()
+        return data if data[:2] == b"\xff\xd8" else None
+    except Exception:
+        return None
+
 def take_snapshot(camera="0"):
     """termux-camera-photo loop source. Honest rate: ~1 fps max, often slower."""
     # Adaptive rate limit: serve cached frame if <0.8s old (camera gets priority, not hammered).
@@ -363,6 +375,8 @@ def take_snapshot(camera="0"):
         with open(SNAP, "rb") as f: return f.read()
     if MOCK:
         data = MOCK_JPEG
+    elif cam_app_snapshot():
+        data = cam_app_snapshot()
     else:
         tmp = SNAP + ".tmp.jpg"
         rc, out, err = run(["termux-camera-photo", "-c", str(camera), tmp], timeout=30)
@@ -842,7 +856,7 @@ class Handler(BaseHTTPRequestHandler):
                 evs=sec_events(100)
                 st.update({"version":SERVER_VERSION,"security":{"unacked":sum(1 for e in evs if not e.get("acked")),"lockdown":load_security()["lockdown"],"tv_adb_open":sec_state["tv_adb"],"verde_adb_tcp":sec_state["verde_adb"],"allowlist_name":load_security()["allowlist"].get("name")},"ip": lan_ip(), "port": PORT, "battery": battery(),
                            "ip_webcam_mjpeg": ip_webcam_url(),
-                           "snapshot_url": "/snapshot", "stream_note": "snapshot refresh ~1fps; IP Webcam app gives true MJPEG/RTSP if installed"})
+                           "snapshot_url": "/snapshot", "stream_note": "Verde Portal camera mode :8789 MJPEG primary; /snapshot proxies it"})
                 return self.send_body(200, json.dumps(st))
             return self.send_body(404, json.dumps({"error": "not found"}))
         except Exception as e:

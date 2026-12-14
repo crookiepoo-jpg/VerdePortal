@@ -116,9 +116,9 @@ suspend fun http(method: String, url: String, cookie: String? = null, json: Stri
     val setCookie = c.headerFields["Set-Cookie"]?.firstOrNull()?.substringBefore(";")
     c.disconnect(); Net(code, body, setCookie)
 }
-suspend fun httpBitmap(url: String, cookie: String): Bitmap? = withContext(Dispatchers.IO) {
+suspend fun httpBitmap(url: String, cookie: String, token: String? = null): Bitmap? = withContext(Dispatchers.IO) {
     val c = URL(url).openConnection() as HttpURLConnection
-    c.connectTimeout = 6000; c.readTimeout = 9000; c.setRequestProperty("Cookie", cookie)
+    c.connectTimeout = 6000; c.readTimeout = 9000; c.setRequestProperty("Cookie", cookie); if (token != null) c.setRequestProperty("X-Cam-Token", token)
     if (c.responseCode != 200) { c.disconnect(); return@withContext null }
     val bmp = BitmapFactory.decodeStream(c.inputStream); c.disconnect(); bmp
 }
@@ -136,9 +136,14 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         pairToken.value = intent?.data?.getQueryParameter("token")
+        intent?.getStringExtra("cam_token")?.let {
+            getSharedPreferences("verde", MODE_PRIVATE).edit().putString("cam_token", it).putBoolean("cam_mode", true).apply()
+        }
+        val camMode = CamDetect.isCameraDevice(this, intent?.getBooleanExtra("cam_mode", false) == true)
         if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7)
-        AlertService.start(this)
-        setContent { Portal(pairToken) }
+        if (camMode) requestPermissions(arrayOf(android.Manifest.permission.CAMERA), 8)
+        else AlertService.start(this)
+        setContent { if (camMode) CameraScreen() else Portal(pairToken) }
     }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent); setIntent(intent)
@@ -294,7 +299,11 @@ fun Portal(pairToken: MutableState<String?>) {
                 val ev = async(Dispatchers.IO) { http("GET", "$base/events", ck) }
                 val se = async(Dispatchers.IO) { http("GET", "$base/security/events", ck) }
                 val al = async(Dispatchers.IO) { http("GET", "$base/security/allowlist", ck) }
-                val bm = async(Dispatchers.IO) { httpBitmap("$base/snapshot?t=${System.currentTimeMillis()}", ck) }
+                val bm = async(Dispatchers.IO) {
+                    val camBase = base.replace(":8788", ":8789")
+                    httpBitmap("$camBase/snapshot.jpg?t=${System.currentTimeMillis()}", ck, store.token())
+                        ?: httpBitmap("$base/snapshot?t=${System.currentTimeMillis()}", ck)
+                }
                 val s = st.await(); val w = wf.await(); val e = ev.await(); val b = bm.await(); val sec = se.await(); val allow = al.await()
                 if (s.code == 401) { cookie = null; connect(); break }
                 ui = ui.copy(
@@ -306,7 +315,10 @@ fun Portal(pairToken: MutableState<String?>) {
                     secUnacked = if (sec.code == 200) JSONObject(sec.body).optInt("unacked", 0) else ui.secUnacked,
                     lockdown = if (sec.code == 200) JSONObject(sec.body).optBoolean("lockdown", false) else ui.lockdown,
                     allowlist = if (allow.code == 200) JSONObject(allow.body).optJSONObject("allowlist")?.toString() ?: ui.allowlist else ui.allowlist)
-            } catch (e: Exception) { ui = ui.copy(detail = "Poll: ${e.message}") }
+            } catch (e: Exception) {
+                ui = ui.copy(detail = "Reconnecting… poll failed: ${e.message} (auto endpoint switch LAN/tailnet)")
+                cookie = null; delay(2000); connect(); break
+            }
             delay(2500)
         }
     }
@@ -328,6 +340,8 @@ fun Portal(pairToken: MutableState<String?>) {
                 Text("● LIVE SNAPSHOT", color = Mint, fontSize = 11.sp, modifier = Modifier.align(Alignment.TopStart).padding(12.dp))
             }
 
+            Text(if (ui.bitmap != null) "CAMERA LIVE · ${Endpoints.label(ui.base)} · auto-reconnect on" else "CAMERA searching… auto-detect LAN/tailnet, watchdog reconnecting",
+                color = if (ui.bitmap != null) Mint else Amber, fontSize = 12.sp, fontWeight = FontWeight.Bold)
             val st = ui.status; val bat = st?.optJSONObject("battery")
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 CardBox("VPN / TAILNET", if (ui.base.contains("100.86")) "CONNECTED" else "STANDBY", "100.86.112.88:8788", Modifier.weight(1f))
