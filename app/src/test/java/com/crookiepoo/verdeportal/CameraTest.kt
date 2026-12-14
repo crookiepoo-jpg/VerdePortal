@@ -9,9 +9,9 @@ class CameraTest {
         assertFalse(Allowlist.isAllowed("10.0.0.9"))
     }
     @Test fun motionDiff() {
-        val a = ByteArray(400) { 100 }; val b = ByteArray(400) { 100 }
+        val a = ByteArray(400) { 100.toByte() }; val b = ByteArray(400) { 100.toByte() }
         assertEquals(0.0, Motion.diffScore(a, b), 0.001)
-        val c = ByteArray(400) { 200 }
+        val c = ByteArray(400) { 127.toByte() }
         assertTrue(Motion.diffScore(a, c) > 0.9)
     }
 }
