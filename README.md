@@ -1,4 +1,4 @@
-## v1.8.3 — Fast cached /status + crash-loop breaker
+## v1.8.4 — Fast cached /status + crash-loop breaker
 - Root cause of step-5b HTTP 000: /status synchronously ran battery/TV/partition on the request thread; curl timed out and verde-complete died before installing the new APK. Now a background thread refreshes a status snapshot every 2s; /status /lan /power /tv /partition serve it instantly (status_age_ms/status_stale). Battery/TV sub-call timeouts <1s. Threaded server, daemon threads.
 - verde-complete: /status timeout is WARN not fatal when health+token-login OK (5b/5c/9); --force-install/--clear-app-data actually wired (were parsed, never used); APK force-installs FIRST, installed version verified after, marker never trusted under force; crash log captured to ~/downloads/verde-portal-crash.log; clear via pm or app deep-link self-clear, token re-injected.
 - Portal: uncaught-crash recorder, guarded startup with safe screen, repeated crashes/stream failures -> persistent snapshot-only SAFE MODE with Retry-stream button. push-all runs --force-install --clear-app-data.

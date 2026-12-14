@@ -10,7 +10,7 @@
 # Idempotent: rerun any time. Fails loud naming the step. Token is never printed; clipboard cleared.
 # Options: --self-test | --no-ship | --no-rotate | --skip-pair-wait | --force-install | --clear-app-data
 # v1.5: token-login primary. Master injects token via deep link + clipboard (local only, never printed).
-# v1.8.3: /status timeout is WARN not fatal when health+login OK; --force-install/--clear-app-data actually wired; crash log captured.
+# v1.8.4: /status timeout is WARN not fatal when health+login OK; --force-install/--clear-app-data actually wired; crash log captured.
 set -u
 set +x
 export GH_PAGER=cat
@@ -97,7 +97,7 @@ open_tailscale_apps() {
   sleep 3
 }
 
-# ---------- v1.8.3: health+login proof (status timeout != fatal) + crash capture ----------
+# ---------- v1.8.4: health+login proof (status timeout != fatal) + crash capture ----------
 health_ok() { curl -s -m 4 "http://$1:$PORT/health" 2>/dev/null | grep -q '"ok"'; }
 login_ok() { # token login proof without printing token/body
   local code
@@ -150,7 +150,7 @@ ensure_tailnet_status() {
   if verify_tailnet_status; then ok "status OK (tailnet) HTTP 200 - Samsung auto-login route verified"; return 0; fi
   reseed_allowlist_restart
   if verify_tailnet_status; then ok "status OK (tailnet) HTTP 200 after allowlist re-seed + restart"; return 0; fi
-  if health_login_ok "$VERDE_TAIL"; then warn "tailnet /status slow/empty (HTTP ${STT_CODE:-none}) BUT tailnet health+token-login OK - continuing (v1.8.3 fast cached /status lands with new server)"; return 0; fi
+  if health_login_ok "$VERDE_TAIL"; then warn "tailnet /status slow/empty (HTTP ${STT_CODE:-none}) BUT tailnet health+token-login OK - continuing (v1.8.4 fast cached /status lands with new server)"; return 0; fi
   open_tailscale_apps
   pause "Tailscale opened on both phones. Turn it ON on BOTH (verde Always-on VPN), wait until verde shows online, then return here."
   if verify_tailnet_status; then ok "status OK (tailnet) HTTP 200 after Tailscale app check"; return 0; fi

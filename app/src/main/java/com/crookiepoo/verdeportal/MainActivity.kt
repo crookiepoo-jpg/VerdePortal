@@ -100,8 +100,8 @@ class Store(ctx: Context) {
     } catch (e: Exception) { null }
     fun hasToken(): Boolean = p.getString("tok_ct", null) != null
     fun clearPairing() { p.edit().remove("tok_iv").remove("tok_ct").remove("fingerprint").putBoolean("paired", false).commit() }
-    // v1.8.3 crash guard: repeated crashes / stream failures -> snapshot-only safe mode
-    var safeMode: Boolean get() = p.getBoolean("safe_mode", false); set(v) = p.edit().putBoolean("safe_mode", v).commit()
+    // v1.8.4 crash guard: repeated crashes / stream failures -> snapshot-only safe mode
+    var safeMode: Boolean get() = p.getBoolean("safe_mode", false); set(v) { p.edit().putBoolean("safe_mode", v).commit() }
     val crashCount: Int get() = p.getInt("crash_count", 0)
     fun noteCrash() {
         val now = System.currentTimeMillis(); val last = p.getLong("last_crash", 0)
@@ -237,7 +237,7 @@ suspend fun httpBitmap(url: String, cookie: String): Bitmap? = withContext(Dispa
     finally { try { c.disconnect() } catch (e: Throwable) {} }
 }
 
-// v1.8.3 server compute + logical partition + robust MJPEG: bounded reusable buffer, strict header/JPEG/dimension validation,
+// v1.8.4 server compute + logical partition + robust MJPEG: bounded reusable buffer, strict header/JPEG/dimension validation,
 // sampled RGB_565 decode, UI delivery throttled, every failure -> reconnect/snapshot, never crash.
 suspend fun mjpegStream(base: String, cookie: String, onFrame: (Bitmap, Double, Long) -> Unit) = withContext(Dispatchers.IO) {
     val c = URL("$base/camera/stream").openConnection() as HttpURLConnection
@@ -310,7 +310,7 @@ class MainActivity : ComponentActivity() {
     private var camForce = mutableStateOf(false)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // v1.8.3 crash guard: record crash, arm snapshot-only safe mode on repeats,
+        // v1.8.4 crash guard: record crash, arm snapshot-only safe mode on repeats,
         // then delegate to the system handler (never swallow into a zombie process).
         try {
             val prev = Thread.getDefaultUncaughtExceptionHandler()

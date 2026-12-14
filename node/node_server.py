@@ -8,7 +8,7 @@ from urllib.parse import urlparse, parse_qs, quote
 HOME = os.path.expanduser("~")
 BASE = os.path.join(HOME, "oldphone-node")
 EVENTS = os.path.join(BASE, "events.log")
-# v1.8.3 fast cached /status + crash-proof Portal (compute + partition from v1.8.3)
+# v1.8.4 fast cached /status + crash-proof Portal (compute + partition from v1.8.4)
 PARTITION_FILE=os.path.join(BASE,"partition.json")
 PARTITION_SERVER=os.path.join(BASE,"server")
 PARTITION_DIRS=("state","logs","snapshots","events","backups","tmp")
@@ -16,7 +16,7 @@ PARTITION_QUOTA_MB=int(os.environ.get("VERDE_PARTITION_QUOTA_MB","512"))
 PARTITION_LOG_MAX=int(os.environ.get("VERDE_PARTITION_LOG_MAX_BYTES",str(5*1024*1024)))
 SNAP = os.path.join(BASE, "snapshot.jpg")
 PORT = int(os.environ.get("NODE_PORT", "8788"))
-SERVER_VERSION = "1.8.3"  # master script verifies this after restart; old server = fail loud
+SERVER_VERSION = "1.8.4"  # master script verifies this after restart; old server = fail loud
 TOKEN = os.environ.get("NODE_TOKEN", "")
 ALERT_URL = os.environ.get("ALERT_URL", "http://192.168.4.28:8787/tv-event")  # main Samsung receiver
 MOCK = os.environ.get("NODE_MOCK", "") == "1"
@@ -827,7 +827,7 @@ def partition_state():
       "note":"Server isolated by sandbox/storage/credentials/ports; standard phone quiet. True disk repartition deliberately not done (wipe/brick risk)."}
 
 
-# --- v1.8.3 fast /status: background-refreshed snapshot, handler NEVER blocks ---
+# --- v1.8.4 fast /status: background-refreshed snapshot, handler NEVER blocks ---
 # Root cause of step-5b HTTP 000: /status synchronously ran battery (termux API
 # up to 5s + dumpsys 4s), TV tcp probes, partition dir-walk and lan_state (which
 # re-ran battery+TV) on the request thread; curl -m 5 timed out -> HTTP 000 and

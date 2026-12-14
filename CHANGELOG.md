@@ -1,5 +1,5 @@
 # Changelog
-## v1.8.3 — Fast cached /status + crash-loop breaker
+## v1.8.4 — Fast cached /status + crash-loop breaker
 - /status background snapshot (2s refresh), instant handler, age/stale flags; battery/TV timeouts <1s; threaded daemon server.
 - verde-complete: status timeout warn-not-fatal if health+login OK; force-install/clear-data wired; APK first + version verify; crash log capture.
 - Portal crash guard + snapshot-only safe mode. push-all force-installs + clears.
