@@ -3,10 +3,11 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 class HandshakeTest {
-    @Test fun tailnetFirstLanFallback() {
-        assertTrue(Endpoints.ALL[0].contains("100.86.112.88"))
-        assertTrue(Endpoints.ALL[1].contains("192.168.4.26"))
-        assertEquals("TAILNET / VPN", Endpoints.label(Endpoints.ALL[0]))
+    @Test fun lanFirstTailnetFallback() {
+        assertTrue(Endpoints.ALL[0].contains("192.168.4.26"))
+        assertTrue(Endpoints.ALL[1].contains("100.86.112.88"))
+        assertEquals("HOME LAN", Endpoints.label(Endpoints.ALL[0]))
+        assertEquals("TAILNET / VPN", Endpoints.label(Endpoints.ALL[1]))
     }
     @Test fun samsungOnlyEndpoints() {
         assertTrue(Endpoints.ALL.none { it.contains("192.168.4.23") }) // TV never a portal endpoint

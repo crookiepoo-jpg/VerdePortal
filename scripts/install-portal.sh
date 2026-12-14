@@ -14,8 +14,8 @@ adb -s $LAN:5555 shell monkey -p com.termux -c android.intent.category.LAUNCHER 
 adb -s $LAN:5555 shell input keycombination 113 31; sleep 1
 adb -s $LAN:5555 shell input text 'cp%s~/storage/downloads/node_server.py%s~/storage/downloads/start-node.sh%s~/oldphone-node/'
 adb -s $LAN:5555 shell input keyevent 66; sleep 1
-adb -s $LAN:5555 shell input text 'tmux%skill-session%s-t%soldnode'
-adb -s $LAN:5555 shell input keyevent 66; sleep 1
+adb -s $LAN:5555 shell input text 'tmux%skill-session%s-t%soldnode;%spkill%s-f%snode_server.py'
+adb -s $LAN:5555 shell input keyevent 66; sleep 2
 adb -s $LAN:5555 shell input text 'tmux%snew%s-d%s-s%soldnode%sbash%s~/oldphone-node/start-node.sh'
 adb -s $LAN:5555 shell input keyevent 66; sleep 4
 echo "LAN:     $(curl -s -m 4 http://$LAN:$PORT/health)"
@@ -25,4 +25,5 @@ echo "Handshake: $(curl -s -m 4 http://$TAIL:$PORT/handshake/challenge | head -c
 adb -s $LAN:5555 shell am start -a android.intent.action.VIEW -d "http://127.0.0.1:$PORT/approve" >/dev/null 2>&1 || true
 echo "Approve screen opened on verde: http://127.0.0.1:$PORT/approve (also http://$TAIL:$PORT/approve from Samsung)"
 echo "Open Verde Portal on Samsung -> it auto-requests pairing -> tap the one huge APPROVE button on verde -> auto-login. No token/QR/clipboard."
+echo "Approve page from Samsung LAN (expect 200): $(curl -s -m 4 -o /dev/null -w '%{http_code}' http://$LAN:$PORT/approve)"
 echo "Unauth security check (expect 401): $(curl -s -m 4 -o /dev/null -w '%{http_code}' http://$TAIL:$PORT/security/events)"

@@ -51,7 +51,7 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 object Endpoints {
-    val ALL = listOf("http://100.86.112.88:8788", "http://192.168.4.26:8788")
+    val ALL = listOf("http://192.168.4.26:8788", "http://100.86.112.88:8788") // LAN first at home, tailnet when away
     fun label(base: String) = if (base.contains("100.86")) "TAILNET / VPN" else "HOME LAN"
 }
 fun hmacHex(key: String, msg: String): String {
@@ -104,7 +104,7 @@ class Store(ctx: Context) {
 }
 
 data class Net(val code: Int, val body: String, val cookie: String?)
-fun http(method: String, url: String, cookie: String? = null, json: String? = null, timeout: Int = 6000): Net {
+suspend fun http(method: String, url: String, cookie: String? = null, json: String? = null, timeout: Int = 6000): Net = withContext(Dispatchers.IO) {
     val c = URL(url).openConnection() as HttpURLConnection
     c.requestMethod = method; c.connectTimeout = timeout; c.readTimeout = timeout
     c.setRequestProperty("Accept", "application/json")
@@ -114,13 +114,13 @@ fun http(method: String, url: String, cookie: String? = null, json: String? = nu
     val stream = if (code in 200..399) c.inputStream else c.errorStream
     val body = stream?.bufferedReader()?.readText() ?: ""
     val setCookie = c.headerFields["Set-Cookie"]?.firstOrNull()?.substringBefore(";")
-    c.disconnect(); return Net(code, body, setCookie)
+    c.disconnect(); Net(code, body, setCookie)
 }
-fun httpBitmap(url: String, cookie: String): Bitmap? {
+suspend fun httpBitmap(url: String, cookie: String): Bitmap? = withContext(Dispatchers.IO) {
     val c = URL(url).openConnection() as HttpURLConnection
     c.connectTimeout = 6000; c.readTimeout = 9000; c.setRequestProperty("Cookie", cookie)
-    if (c.responseCode != 200) { c.disconnect(); return null }
-    val bmp = BitmapFactory.decodeStream(c.inputStream); c.disconnect(); return bmp
+    if (c.responseCode != 200) { c.disconnect(); return@withContext null }
+    val bmp = BitmapFactory.decodeStream(c.inputStream); c.disconnect(); bmp
 }
 
 data class Ui(
@@ -158,6 +158,7 @@ fun Portal(pairToken: MutableState<String?>) {
     var paste by remember { mutableStateOf("") }
     var tick by remember { mutableIntStateOf(0) }
     var confirmLock by remember { mutableStateOf(false) }
+    var pairing by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     suspend fun handshake(base: String, token: String?): Pair<String, JSONObject> {
@@ -193,27 +194,34 @@ fun Portal(pairToken: MutableState<String?>) {
 
     // v1.2: tap Pair -> verde shows ONE huge APPROVE button -> auto handshake/login. No token/QR/clipboard.
     suspend fun pairWithApprove() {
-        ui = ui.copy(phase = "PAIRING", detail = "Finding verde…", mismatch = false)
+        if (pairing) return
+        pairing = true
+        try { pairWithApproveInner() } finally { pairing = false }
+    }
+    suspend fun pairWithApproveInner() {
+        ui = ui.copy(phase = "PAIRING", detail = "Requesting pairing — HOME LAN first, then TAILNET…", mismatch = false)
         var lastErr = "verde unreachable"
         for (base in Endpoints.ALL) {
             try {
+                ui = ui.copy(phase = "PAIRING", base = base, detail = "Trying ${Endpoints.label(base)} ($base)…")
                 val health = http("GET", "$base/health", timeout = 3500)
-                if (health.code != 200) { lastErr = "${Endpoints.label(base)} health ${health.code}"; continue }
+                if (health.code != 200) { lastErr = "${Endpoints.label(base)} health HTTP ${health.code}"; continue }
+                ui = ui.copy(phase = "PAIRING", base = base, detail = "Verde found on ${Endpoints.label(base)} — sending pair request…")
                 val pub = store.rsaPublic()
                 val mod = Base64.encodeToString(pub.modulus.toByteArray(), Base64.NO_WRAP)
                 val exp = Base64.encodeToString(pub.publicExponent.toByteArray(), Base64.NO_WRAP)
                 val req = http("POST", "$base/pair/request", json = JSONObject()
                     .put("device_id", store.deviceId).put("name", "Galaxy A42 Verde Portal")
                     .put("pubkey_mod", mod).put("pubkey_exp", exp).toString())
-                if (req.code != 200) throw Exception(JSONObject(req.body).optString("error", "pair request ${req.code}"))
+                if (req.code != 200) throw Exception("HTTP ${req.code}: " + runCatching { JSONObject(req.body).optString("error") }.getOrDefault(req.body.take(120)))
                 val rid = JSONObject(req.body).optString("request_id")
                 ui = ui.copy(phase = "WAITING APPROVAL", base = base,
-                    detail = "👉 Tap the big APPROVE button on verde now. Expires in 2 minutes. Auto-login follows.")
+                    detail = "Request sent via ${Endpoints.label(base)}. 👉 Tap the big APPROVE button on verde now. Expires in 2 minutes. Auto-login follows.")
                 val deadline = System.currentTimeMillis() + 125_000
                 while (System.currentTimeMillis() < deadline) {
                     delay(2000)
                     val st = http("GET", "$base/pair/status?device_id=${store.deviceId}&request_id=$rid", timeout = 4000)
-                    if (st.code != 200) continue
+                    if (st.code != 200) { ui = ui.copy(detail = "Waiting approval… status check HTTP ${st.code} via ${Endpoints.label(base)} (retrying)"); continue }
                     when (JSONObject(st.body).optString("status")) {
                         "approved" -> {
                             ui = ui.copy(phase = "APPROVED", detail = "Approved on verde — auto handshake/login…")
@@ -227,11 +235,11 @@ fun Portal(pairToken: MutableState<String?>) {
                 ui = ui.copy(phase = "PAIRING EXPIRED", detail = "No approval in 2 minutes. Tap Pair again."); return
             } catch (e: Exception) { lastErr = "${Endpoints.label(base)}: ${e.message}" }
         }
-        ui = ui.copy(phase = "PAIRING REQUIRED", detail = lastErr)
+        ui = ui.copy(phase = "PAIRING FAILED", detail = "Pair failed — $lastErr. Check verde node is up, then tap Pair to retry.")
     }
 
     suspend fun connect(tokenOverride: String? = null) {
-        ui = ui.copy(phase = "CONNECTING", detail = "Tailnet first, LAN fallback…", mismatch = false)
+        ui = ui.copy(phase = "CONNECTING", detail = "Home LAN first, tailnet fallback…", mismatch = false)
         val token = tokenOverride ?: store.token()
         var lastErr = "verde unreachable"
         for (base in Endpoints.ALL) {
@@ -313,9 +321,10 @@ fun Portal(pairToken: MutableState<String?>) {
                 Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Panel).border(1.dp, Line, RoundedCornerShape(16.dp)).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("PAIR THIS PHONE — ONE APPROVE TAP", fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
                     Text("Tap Pair below, then tap the single huge APPROVE button on verde. This phone auto-completes the handshake and logs in — no token typing, clipboard or QR. Request expires in 2 minutes; only this Samsung can request or approve.", color = Dim, fontSize = 13.sp)
-                    Button(onClick = { scope.launch { pairWithApprove() } }, modifier = Modifier.fillMaxWidth().height(64.dp)) {
-                        Text(if (ui.phase == "WAITING APPROVAL") "WAITING — TAP APPROVE ON VERDE" else "▶ PAIR — APPROVE ON VERDE", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    Button(onClick = { scope.launch { pairWithApprove() } }, enabled = !pairing, modifier = Modifier.fillMaxWidth().height(64.dp)) {
+                        Text(when { ui.phase == "WAITING APPROVAL" -> "WAITING — TAP APPROVE ON VERDE"; pairing -> "PAIRING…"; ui.phase == "PAIRING FAILED" -> "↻ RETRY PAIR — APPROVE ON VERDE"; else -> "▶ PAIR — APPROVE ON VERDE" }, fontSize = 17.sp, fontWeight = FontWeight.Bold)
                     }
+                    Text(ui.phase + " — " + ui.detail, color = if (ui.phase.contains("FAILED") || ui.phase.contains("DENIED")) Red else Amber, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                     Text("Fallback only (QR/token):", color = Dim, fontSize = 12.sp)
                     OutlinedTextField(paste, { paste = it }, label = { Text("Node token (once)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {

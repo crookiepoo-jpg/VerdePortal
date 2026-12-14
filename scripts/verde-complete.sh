@@ -1,0 +1,317 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# verde-complete.sh - ENTIRE Verde Portal process in one script. Run on the Samsung in Termux.
+#   bash ~/downloads/verde-complete.sh
+# Does: verify zip/version -> 4-part ship if needed -> install APK -> push server to verde via ADB
+#       -> rotate exposed token (never printed) -> add Samsung tailnet IP to verde allowlist
+#       -> restart node -> verify health LAN+tailnet -> approve endpoint 200 from Samsung
+#       -> open app + approve screen -> ONE Pair tap (Samsung) + ONE Approve tap (verde)
+#       -> verify paired handshake/status/security -> intrusion denied test -> summary.
+# Idempotent: rerun any time. Fails loud naming the step. Token is never printed; clipboard cleared.
+# Options: --self-test (offline logic check) | --no-ship | --no-rotate | --skip-pair-wait
+set -u
+set +x
+export GH_PAGER=cat
+
+VERDE_LAN=192.168.4.26
+VERDE_TAIL=100.86.112.88
+SAMSUNG_LAN_DEFAULT=192.168.4.28
+TV_IP=192.168.4.23
+PORT=8788
+DL="$HOME/downloads"
+REPO="$DL/verde-portal"
+ENVF="$HOME/.oldphone-node.env"
+MARKER="$HOME/.verde-portal-installed-version"
+PKG=com.crookiepoo.verdeportal
+STEP="startup"
+DO_SHIP=1; DO_ROTATE=1; WAIT_PAIR=1
+for a in "$@"; do case "$a" in
+  --no-ship) DO_SHIP=0;; --no-rotate) DO_ROTATE=0;; --skip-pair-wait) WAIT_PAIR=0;;
+  --self-test) SELFTEST=1;; *) echo "Unknown option: $a"; exit 2;;
+esac; done
+
+step() { STEP="$1"; printf '\n\033[1;32m== %s ==\033[0m\n' "$1"; }
+ok()   { printf '  \033[1;32mOK\033[0m %s\n' "$*"; }
+warn() { printf '  \033[1;33mWARN\033[0m %s\n' "$*"; }
+die()  { printf '\n\033[1;31mFAILED at step: %s\033[0m\n  %s\n  Fix that, then rerun: bash ~/downloads/verde-complete.sh  (idempotent)\n' "$STEP" "$*"; clear_clip; exit 1; }
+clear_clip() { command -v termux-clipboard-set >/dev/null 2>&1 && printf '' | termux-clipboard-set 2>/dev/null; return 0; }
+pause() { printf '\n>>> %s\n>>> Press Enter when done... ' "$1"; read -r _ || true; }
+
+# ---------- pure helpers (self-tested) ----------
+version_ge() { # version_ge A B -> true if A >= B (dotted numeric)
+  local a="$1" b="$2" i x y
+  local IFS=.; set -- $a; local aa=("$@"); set -- $b; local bb=("$@"); unset IFS
+  for i in 0 1 2 3; do x=${aa[$i]:-0}; y=${bb[$i]:-0}
+    x=${x%%[^0-9]*}; y=${y%%[^0-9]*}; x=${x:-0}; y=${y:-0}
+    [ "$x" -gt "$y" ] && return 0; [ "$x" -lt "$y" ] && return 1
+  done; return 0
+}
+valid_tailnet() { # 100.64.0.0/10, not verde itself
+  case "$1" in 100.*.*.*) ;; *) return 1;; esac
+  local o2; o2=$(printf %s "$1" | cut -d. -f2)
+  case "$o2" in ''|*[!0-9]*) return 1;; esac
+  [ "$o2" -ge 64 ] && [ "$o2" -le 127 ] && [ "$1" != "$VERDE_TAIL" ]
+}
+valid_ipv4() { printf %s "$1" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; }
+
+if [ "${SELFTEST:-0}" = 1 ]; then
+  version_ge 1.2.0 1.2.0 && version_ge 1.2.0 1.1.0 && ! version_ge 1.1.0 1.2.0 || { echo "SELFTEST FAIL version_ge"; exit 1; }
+  valid_tailnet 100.101.2.3 && ! valid_tailnet 100.86.112.88 && ! valid_tailnet 192.168.4.28 && ! valid_tailnet 100.200.1.1 || { echo "SELFTEST FAIL valid_tailnet"; exit 1; }
+  valid_ipv4 192.168.4.28 && ! valid_ipv4 abc || { echo "SELFTEST FAIL valid_ipv4"; exit 1; }
+  echo "SELFTEST OK (version compare, tailnet validation, ipv4)"; exit 0
+fi
+
+trap 'die "interrupted (Ctrl-C)"' INT
+clear_clip
+
+# ---------- 1. Preflight + zip/version ----------
+step "1/10 Preflight: tools, zip, version"
+for c in adb curl unzip python3; do command -v "$c" >/dev/null || die "missing tool: $c (pkg install $c)"; done
+[ -f "$ENVF" ] || die "missing $ENVF (node token env) - run oldphone setup first"
+ZIP=$(ls -v "$DL"/verde-portal-v*.zip 2>/dev/null | tail -1)
+[ -n "$ZIP" ] || die "no verde-portal-v*.zip in $DL - download the latest zip first"
+ZIPVER=$(basename "$ZIP" .zip | sed 's/^verde-portal-v//')
+INNER=$(unzip -p "$ZIP" version.txt 2>/dev/null | tr -d ' \r\n')
+[ -n "$INNER" ] || die "zip $ZIP has no version.txt - wrong/corrupt zip"
+[ "$INNER" = "$ZIPVER" ] || die "zip filename v$ZIPVER but inside version.txt=$INNER - mismatched zip, download again"
+unzip -l "$ZIP" | grep -q 'node/node_server.py' || die "zip missing node/node_server.py"
+unzip -l "$ZIP" | grep -q 'scripts/ship.sh' || die "zip missing scripts/ship.sh"
+ok "zip $(basename "$ZIP") version $ZIPVER verified"
+
+# Samsung IPs: LAN from route to verde; tailnet from tailscale CLI / interfaces / route src
+SAMSUNG_LAN=$(ip route get "$VERDE_LAN" 2>/dev/null | grep -oE 'src [0-9.]+' | awk '{print $2}' | head -1)
+valid_ipv4 "${SAMSUNG_LAN:-}" || SAMSUNG_LAN=$SAMSUNG_LAN_DEFAULT
+SAMSUNG_TAIL=""
+if command -v tailscale >/dev/null 2>&1; then
+  SAMSUNG_TAIL=$(tailscale ip -4 2>/dev/null | head -1)
+fi
+if ! valid_tailnet "${SAMSUNG_TAIL:-}"; then
+  SAMSUNG_TAIL=$(ip route get "$VERDE_TAIL" 2>/dev/null | grep -oE 'src [0-9.]+' | awk '{print $2}' | head -1)
+fi
+if ! valid_tailnet "${SAMSUNG_TAIL:-}"; then
+  SAMSUNG_TAIL=$( { ip -4 -o addr 2>/dev/null; ifconfig 2>/dev/null; } | grep -oE '100\.[0-9]+\.[0-9]+\.[0-9]+' | grep -v "^$VERDE_TAIL\$" | head -1)
+fi
+if ! valid_tailnet "${SAMSUNG_TAIL:-}"; then
+  warn "could not auto-detect Samsung tailnet IP (Tailscale app has no CLI in Termux)"
+  printf '  Open Tailscale app, note THIS phone (galaxy-a42-5g) 100.x address.\n  Samsung tailnet IP: '
+  read -r SAMSUNG_TAIL || true
+  valid_tailnet "${SAMSUNG_TAIL:-}" || die "not a valid Samsung tailnet IP: '${SAMSUNG_TAIL:-}' (must be 100.64-127.x.x, not verde $VERDE_TAIL). Turn Tailscale ON and rerun."
+fi
+ok "Samsung LAN $SAMSUNG_LAN, Samsung tailnet $SAMSUNG_TAIL, verde $VERDE_LAN / $VERDE_TAIL"
+
+# ---------- 2. ADB to verde ----------
+step "2/10 ADB to verde ($VERDE_LAN:5555)"
+adb connect "$VERDE_LAN:5555" >/dev/null 2>&1
+adb -s "$VERDE_LAN:5555" shell echo VERDE_OK 2>/dev/null | grep -q VERDE_OK \
+  || die "ADB to verde failed. On verde: Developer options -> Wireless debugging ON (or USB + adb tcpip 5555), same Wi-Fi, then rerun."
+ok "verde ADB up"
+
+# ---------- 3. Ship (4-part) if needed + install APK ----------
+step "3/10 Verde Portal app v$ZIPVER (ship if needed, install)"
+INSTALLED=""
+for d in dumpsys /system/bin/dumpsys; do
+  command -v "$d" >/dev/null 2>&1 || [ -x "$d" ] || continue
+  INSTALLED=$("$d" package "$PKG" 2>/dev/null | grep -m1 versionName | sed 's/.*versionName=//' | tr -d ' \r')
+  [ -n "$INSTALLED" ] && break
+done
+[ -n "$INSTALLED" ] || INSTALLED=$(cat "$MARKER" 2>/dev/null || true)
+APK=$(find "$DL/verde-apk" -name '*.apk' 2>/dev/null | head -1)
+NEED_SHIP=0
+REPOVER=$(cat "$REPO/version.txt" 2>/dev/null | tr -d ' \r\n')
+if [ -n "$INSTALLED" ] && version_ge "$INSTALLED" "$ZIPVER"; then
+  ok "app already v$INSTALLED (>= v$ZIPVER), skipping ship"
+elif [ -n "$APK" ] && [ "$REPOVER" = "$ZIPVER" ]; then
+  ok "v$ZIPVER build already passed, APK present - skipping rebuild, install step next"
+elif [ "$DO_SHIP" = 0 ]; then
+  warn "--no-ship given; installed='${INSTALLED:-unknown}' target v$ZIPVER"
+else
+  NEED_SHIP=1
+fi
+if [ "$NEED_SHIP" = 1 ]; then
+  command -v gh >/dev/null || die "gh missing (pkg install gh) - needed for 4-part ship"
+  gh auth status >/dev/null 2>&1 || die "gh not logged in: run gh auth login, then rerun"
+  if [ ! -d "$REPO/.git" ]; then
+    warn "no repo at $REPO - creating it (first time)"
+    mkdir -p "$REPO" && unzip -qo "$ZIP" -d "$REPO" || die "unzip to $REPO failed"
+    ( cd "$REPO" && git init -q && git add -A && git commit -qm "Verde Portal v$ZIPVER" \
+      && gh repo create crookiepoo-jpg/VerdePortal --public --source=. --push ) \
+      || die "repo create/push failed (if repo already exists: gh repo clone crookiepoo-jpg/VerdePortal $REPO, then rerun)"
+  fi
+  # ship.sh must run from a copy so its own unzip cannot overwrite the running script
+  unzip -qo "$ZIP" -d "$REPO" || die "unzip v$ZIPVER into repo failed"
+  cp "$REPO/scripts/ship.sh" "$HOME/ship.sh" || die "copy ship.sh failed"
+  echo "  Running exact SecMon 4-part ship ([1/4] Unpacking -> [2/4] Committing -> [3/4] Pushing -> [4/4] Building)..."
+  bash "$HOME/ship.sh" || die "4-part ship/build failed - see output above / ~/verde-portal-errors.txt"
+  APK=$(find "$DL/verde-apk" -name '*.apk' 2>/dev/null | head -1)
+  [ -n "$APK" ] || die "build passed but no APK in $DL/verde-apk"
+  ok "BUILD PASSED, APK ready"
+fi
+if [ -n "$INSTALLED" ] && version_ge "$INSTALLED" "$ZIPVER"; then
+  :
+elif [ -n "$APK" ]; then
+  command -v termux-open >/dev/null && termux-open "$APK" >/dev/null 2>&1
+  pause "Tap INSTALL/UPDATE on the Verde Portal installer (updates in place, pairing/prefs survive; cancel only if it already shows v$ZIPVER installed), then return here."
+  printf %s "$ZIPVER" > "$MARKER"
+  ok "app v$ZIPVER install confirmed by you"
+else
+  die "no APK to install and app not at v$ZIPVER - rerun without --no-ship"
+fi
+
+# ---------- 4. Rotate exposed token + allowlist + push server (one verde helper) ----------
+step "4/10 Rotate token (never printed) + Samsung allowlist + push server to verde"
+set -a; . "$ENVF"; set +a
+[ -n "${NODE_TOKEN:-}" ] || die "NODE_TOKEN empty in $ENVF"
+if [ "$DO_ROTATE" = 1 ]; then
+  NEW=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  [ "${#NEW}" -eq 64 ] || die "token generation failed"
+  cp "$ENVF" "$ENVF.bak"; chmod 600 "$ENVF.bak"
+  awk -v t="$NEW" 'BEGIN{d=0} /^(export )?NODE_TOKEN=/{print "NODE_TOKEN=" t; d=1; next} {print} END{if(!d) print "NODE_TOKEN=" t}' \
+    "$ENVF" > "$ENVF.tmp" && mv "$ENVF.tmp" "$ENVF" && chmod 600 "$ENVF" || die "updating $ENVF failed"
+  printf %s "$NEW" > "$HOME/.verde-new-token.tmp"; chmod 600 "$HOME/.verde-new-token.tmp"
+  NODE_TOKEN="$NEW"; unset NEW
+  ok "new token generated, Samsung env updated (old exposed token dies at verde restart)"
+else
+  printf %s "$NODE_TOKEN" > "$HOME/.verde-new-token.tmp"; chmod 600 "$HOME/.verde-new-token.tmp"
+  warn "--no-rotate: keeping current token (exposed token stays live - not recommended)"
+fi
+# Verde-side helper: token env + security.json allowlist (Samsung LAN+tailnet), deletes its inputs.
+cat > "$HOME/.verde-apply.py" <<'PY'
+import json, os, pathlib, sys
+home = pathlib.Path.home(); base = home/"oldphone-node"; dl = home/"storage/downloads"
+tok = (dl/".verde-new-token.tmp").read_text().strip()
+lan, tail = sys.argv[1], sys.argv[2]
+env = home/".node.env"
+lines = env.read_text().splitlines() if env.exists() else []
+out, done = [], False
+for ln in lines:
+    if ln.startswith("NODE_TOKEN=") or ln.startswith("export NODE_TOKEN="):
+        if not done: out.append("NODE_TOKEN=" + tok); done = True
+    else: out.append(ln)
+if not done: out.append("NODE_TOKEN=" + tok)
+env.write_text("\n".join(out) + "\n"); os.chmod(env, 0o600)
+base.mkdir(exist_ok=True); secf = base/"security.json"
+try: sec = json.loads(secf.read_text())
+except Exception: sec = {}
+a = sec.setdefault("allowlist", {})
+a.setdefault("name", "Samsung Galaxy A42 (only device)")
+for key, val in (("lan_ips", lan), ("tailnet_ips", tail)):
+    lst = a.setdefault(key, [])
+    if val and val not in lst: lst.append(val)
+for key in ("macs", "learned_ips", "paired_device_ids"): a.setdefault(key, [])
+sec.setdefault("lockdown", False)
+tmp = str(secf) + ".tmp"; pathlib.Path(tmp).write_text(json.dumps(sec, indent=1)); os.replace(tmp, secf)
+os.chmod(secf, 0o600)
+for f in (dl/".verde-new-token.tmp", dl/".verde-apply.py"):
+    try: f.unlink()
+    except OSError: pass
+print("verde token+allowlist applied")
+PY
+python3 -m py_compile "$HOME/.verde-apply.py" || die "verde helper does not compile"
+[ -f "$REPO/node/node_server.py" ] || unzip -qo "$ZIP" -d "$REPO" || die "cannot extract server from zip"
+adb -s "$VERDE_LAN:5555" push "$REPO/node/node_server.py" /sdcard/Download/node_server.py >/dev/null || die "push node_server.py failed"
+adb -s "$VERDE_LAN:5555" push "$REPO/scripts/start-node.sh" /sdcard/Download/start-node.sh >/dev/null || die "push start-node.sh failed"
+adb -s "$VERDE_LAN:5555" push "$HOME/.verde-new-token.tmp" /sdcard/Download/.verde-new-token.tmp >/dev/null || die "push token tmp failed"
+adb -s "$VERDE_LAN:5555" push "$HOME/.verde-apply.py" /sdcard/Download/.verde-apply.py >/dev/null || die "push helper failed"
+rm -f "$HOME/.verde-new-token.tmp" "$HOME/.verde-apply.py"
+ok "server + helper pushed to verde (token in shared storage only until helper runs, then deleted)"
+
+# Drive verde Termux by ADB typing (RUN_COMMAND is blocked by Android; this is the proven route)
+vtype() { adb -s "$VERDE_LAN:5555" shell input text "$1"; adb -s "$VERDE_LAN:5555" shell input keyevent 66; sleep "${2:-1}"; }
+adb -s "$VERDE_LAN:5555" shell monkey -p com.termux -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; sleep 2
+adb -s "$VERDE_LAN:5555" shell input keycombination 113 31; sleep 1   # Ctrl-C any foreground node/menu
+vtype 'cp%s~/storage/downloads/node_server.py%s~/storage/downloads/start-node.sh%s~/oldphone-node/' 1
+vtype "python3%s~/storage/downloads/.verde-apply.py%s$SAMSUNG_LAN%s$SAMSUNG_TAIL" 2
+vtype 'tmux%skill-session%s-t%soldnode;%spkill%s-f%snode_server.py' 2
+vtype 'tmux%snew%s-d%s-s%soldnode%sbash%s~/oldphone-node/start-node.sh' 5
+ok "verde node restarted in tmux with new token + Samsung allowlist ($SAMSUNG_LAN + $SAMSUNG_TAIL)"
+
+# ---------- 5. Health LAN + tailnet ----------
+step "5/10 Verify node health (LAN + tailnet)"
+health() { curl -s -m 5 "http://$1:$PORT/health" 2>/dev/null; }
+for i in 1 2 3 4 5 6; do
+  L=$(health "$VERDE_LAN"); T=$(health "$VERDE_TAIL")
+  case "$L" in *'"ok"'*) case "$T" in *'"ok"'*) break;; esac;; esac
+  sleep 3
+done
+case "${L:-}" in *'"ok"'*) ok "LAN health $L";; *) die "LAN health failed: '${L:-empty}' - verde Termux: tail ~/oldphone-node/node.log";; esac
+case "${T:-}" in *'"ok"'*) ok "tailnet health $T";; *) die "tailnet health failed: '${T:-empty}' - Tailscale ON on both phones? verde online in tailnet?";; esac
+
+# ---------- 6. Approve endpoint must be 200 from Samsung (the 401 fix) ----------
+step "6/10 Approve endpoint from Samsung (was 401, must be 200)"
+code() { curl -s -m 5 -o /dev/null -w '%{http_code}' "$1" 2>/dev/null; }
+AC=$(code "http://$VERDE_TAIL:$PORT/approve")
+if [ "$AC" != 200 ]; then
+  warn "approve via tailnet = $AC (expect 200). Retrying after 5s (allowlist/restart settle)..."
+  sleep 5; AC=$(code "http://$VERDE_TAIL:$PORT/approve")
+fi
+[ "$AC" = 200 ] || die "approve endpoint still $AC from Samsung tailnet. Check: Tailscale ON here, Samsung tailnet IP really $SAMSUNG_TAIL, verde node restarted (step 4). Rerun is safe."
+ok "approve endpoint 200 from Samsung tailnet - allowlist fixed"
+LC=$(code "http://$VERDE_LAN:$PORT/approve")
+[ "$LC" = 200 ] && ok "approve endpoint 200 from Samsung LAN" || warn "approve via LAN = $LC (tailnet OK, pairing can proceed)"
+
+# ---------- 7. Already paired? ----------
+step "7/10 Pairing state"
+auth_get() { curl -s -m 5 -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_TAIL:$PORT$1" 2>/dev/null; }
+paired_count() { auth_get /handshake/devices | python3 -c 'import json,sys
+try: d=json.load(sys.stdin); print(sum(1 for x in d.get("devices",[]) if not x.get("revoked")))
+except Exception: print(0)' 2>/dev/null; }
+PC=$(paired_count); PC=${PC:-0}
+if [ "$PC" -ge 1 ] 2>/dev/null; then ok "already paired ($PC device) - signature auto-login, no taps needed"; ALREADY=1; else ALREADY=0; ok "not paired yet - one Pair tap + one Approve tap next"; fi
+
+# ---------- 8. Open app + approve screen, guide the two taps ----------
+if [ "$ALREADY" = 0 ]; then
+  step "8/10 Pair: ONE tap on Samsung, ONE tap on verde"
+  adb -s "$VERDE_LAN:5555" shell am start -a android.intent.action.VIEW -d "http://127.0.0.1:$PORT/approve" >/dev/null 2>&1 || true
+  ok "approve screen opened on verde"
+  command -v termux-open-url >/dev/null 2>&1 && termux-open-url "verdeportal://pair" >/dev/null 2>&1 || true
+  echo "  1) Open Verde Portal on THIS Samsung (if it did not open itself)."
+  echo "  2) Tap the big PAIR - APPROVE ON VERDE button. (Ignore the token field - no token needed.)"
+  echo "  3) On verde, tap the one huge APPROVE button within 2 minutes."
+  if [ "$WAIT_PAIR" = 1 ]; then
+    echo "  Waiting for pairing to complete (up to 3 minutes, Ctrl-C to stop waiting)..."
+    for i in $(seq 1 36); do
+      PC=$(paired_count); PC=${PC:-0}
+      [ "$PC" -ge 1 ] 2>/dev/null && break
+      sleep 5
+    done
+    [ "${PC:-0}" -ge 1 ] 2>/dev/null || die "pairing did not complete in 3 minutes. Tap Pair again (request expires in 2 min), tap APPROVE on verde, rerun - or check verde approve screen is showing your Samsung."
+    ok "PAIRED - app auto-completes RSA handshake + login"
+  else
+    pause "Do the Pair tap + verde APPROVE tap now."
+  fi
+else
+  step "8/10 Pair (skipped - already paired)"
+fi
+
+# ---------- 9. Verify handshake/status/security + intrusion denied ----------
+step "9/10 Verify status, security, intrusion denied"
+ST=$(auth_get /status)
+case "$ST" in *'"security"'*) ok "status OK: $(printf %s "$ST" | head -c 220)";; *) die "authenticated /status failed: '${ST:-empty}'";; esac
+SE=$(auth_get /security/events)
+case "$SE" in *'"unacked"'*) ok "security events OK: $(printf %s "$SE" | head -c 160)";; *) die "/security/events failed: '${SE:-empty}'";; esac
+AL=$(auth_get /security/allowlist)
+case "$AL" in *"$SAMSUNG_TAIL"*) ok "allowlist contains Samsung tailnet $SAMSUNG_TAIL";; *) warn "allowlist response did not show $SAMSUNG_TAIL: $(printf %s "$AL" | head -c 200)";; esac
+UC=$(code "http://$VERDE_TAIL:$PORT/security/events")
+[ "$UC" = 401 ] && ok "unauthenticated security access denied (401)" || die "unauthenticated /security/events = $UC, expected 401"
+UC2=$(code "http://$VERDE_TAIL:$PORT/snapshot")
+[ "$UC2" = 401 ] && ok "unauthenticated camera denied (401)" || warn "unauthenticated /snapshot = $UC2 (expected 401)"
+# Real unknown-device test: TV (not Samsung) tries approve page -> must be 403 + intrusion event.
+if adb connect "$TV_IP:5555" >/dev/null 2>&1 && adb -s "$TV_IP:5555" shell echo TV_OK 2>/dev/null | grep -q TV_OK; then
+  TVOUT=$(adb -s "$TV_IP:5555" shell "curl -s -m 4 -o /dev/null -w %{http_code} http://$VERDE_LAN:$PORT/approve 2>/dev/null || wget -qO- http://$VERDE_LAN:$PORT/approve 2>/dev/null | head -c 60" 2>/dev/null | tr -d '\r')
+  case "$TVOUT" in
+    403*|*Only\ verde*) ok "unknown device (TV $TV_IP) approve attempt DENIED (403) - intrusion alert expected in app";;
+    "") warn "TV has no curl/wget for unknown-device test - skipped (unauth 401 tests above still passed)";;
+    *) warn "TV approve test returned: $TVOUT (expected 403)";;
+  esac
+else
+  warn "TV ADB not reachable - unknown-device test skipped (unauth 401 tests above still passed)"
+fi
+
+# ---------- 10. Summary ----------
+step "10/10 Complete"
+clear_clip
+echo "  Verde Portal v$ZIPVER installed | node health LAN+tailnet OK | approve 200 from Samsung"
+echo "  Samsung allowlisted: LAN $SAMSUNG_LAN + tailnet $SAMSUNG_TAIL (paired RSA key = strong identity)"
+echo "  Token rotated, never printed, clipboard cleared. Paired auto-login from now on."
+echo "  Portal: http://$VERDE_TAIL:$PORT/login (Tailscale on) | Approve: http://$VERDE_TAIL:$PORT/approve"
+echo "  Intrusion alerts: Portal guard notifications + Intrusion Center. Keep TV/verde debugging OFF except while you control them."
+printf '\033[1;32mVERDE COMPLETE\033[0m\n'

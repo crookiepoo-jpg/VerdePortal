@@ -53,21 +53,21 @@ def approve_page():
     import html as _h
     pp=pair_cleanup()
     if not pp or pp.get("status")!="pending":
-        body="<h1>VERDE PAIRING</h1><p class=wait>No pending request.</p><p>Open Verde Portal on the Samsung and tap Pair.<br>This screen refreshes automatically.</p>"
-        return "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><meta http-equiv=refresh content=3><title>Verde Approve</title><style>body{background:#050807;color:#d8ffe9;font-family:system-ui;display:grid;place-items:center;min-height:100vh;margin:0;text-align:center;padding:20px}h1{letter-spacing:3px}.wait{font-size:28px;color:#ffb84d}</style></head><body><div>"+body+"</div></body></html>"
+        body="<h1>VERDE PAIRING</h1><p class=wait>No pending request.</p><p>Open Verde Portal on the Samsung and tap Pair.<br>APPROVE button appears here automatically.</p>"
+        return "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1,viewport-fit=cover'><title>Verde Approve</title><style>*{box-sizing:border-box}html,body{margin:0;padding:0;overflow-x:hidden;background:#050807}body{color:#d8ffe9;font-family:system-ui;display:grid;place-items:center;min-height:100dvh;text-align:center;padding:20px;border:0;outline:0}h1{letter-spacing:3px}.wait{font-size:28px;color:#ffb84d}</style></head><body><div>"+body+"</div><script>setInterval(function(){fetch('/approve/status').then(function(r){return r.json()}).then(function(j){if(j.pending)location.reload()}).catch(function(){})},2500)</script></body></html>"
     left=max(0,int(pp["expires"]-time.time()))
-    return f"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><meta http-equiv=refresh content=5><title>Verde Approve</title>
-<style>body{{background:#050807;color:#d8ffe9;font-family:system-ui;margin:0;padding:22px;text-align:center}}h1{{letter-spacing:3px}}
+    return f"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1,viewport-fit=cover'><title>Verde Approve</title>
+<style>*{{box-sizing:border-box}}html,body{{margin:0;padding:0;overflow-x:hidden;background:#050807}}body{{color:#d8ffe9;font-family:system-ui;padding:22px;text-align:center;border:0;outline:0;min-height:100dvh}}h1{{letter-spacing:3px}}
 .card{{background:#0b1512;border:2px solid #2a7a5c;border-radius:18px;padding:22px;max-width:560px;margin:18px auto;font-size:19px;line-height:1.55}}
-.mono{{font-family:monospace;word-break:break-all;color:#7fd8b2}}button{{width:min(92vw,560px);border:0;border-radius:18px;padding:34px 18px;font-size:38px;font-weight:900;letter-spacing:3px;margin:10px auto;display:block}}
+.mono{{font-family:monospace;word-break:break-all;color:#7fd8b2}}button{{width:min(100%,560px);border:0;border-radius:18px;padding:34px 18px;font-size:38px;font-weight:900;letter-spacing:3px;margin:10px auto;display:block}}
 .approve{{background:#18c964;color:#02120a}}.deny{{background:#2a0b0b;color:#ff8a8a;border:2px solid #ff5a5a;font-size:22px;padding:18px}}</style></head><body>
 <h1>PAIR THIS DEVICE?</h1><div class=card><b>{_h.escape(pp['name'])}</b><br>From Samsung allowlist IP <span class=mono>{_h.escape(pp['ip'])}</span><br>
-Device <span class=mono>{_h.escape(pp['device_id'][:8])}</span> · Key fingerprint <span class=mono>{pair_fp(pp['pubkey_mod'])}</span><br>Expires in {left}s · Only approve if you just tapped Pair on your Samsung.</div>
+Device <span class=mono>{_h.escape(pp['device_id'][:8])}</span> · Key fingerprint <span class=mono>{pair_fp(pp['pubkey_mod'])}</span><br>Expires in <span id=left>{left}</span>s · Only approve if you just tapped Pair on your Samsung.</div>
 <form method=POST action=/pair/approve><input type=hidden name=request_id value="{pp['request_id']}"><input type=hidden name=approve_token value="{pp['approve_token']}"><button class=approve>✓ APPROVE</button></form>
 <form method=POST action=/pair/deny><input type=hidden name=request_id value="{pp['request_id']}"><input type=hidden name=approve_token value="{pp['approve_token']}"><button class=deny>DENY</button></form>
-</body></html>"""
+<script>var l={left};setInterval(function(){{l--;var e=document.getElementById('left');if(e)e.textContent=Math.max(0,l);if(l<=0)location.reload()}},1000)</script></body></html>"""
 def pair_done_page(msg):
-    return "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><meta http-equiv=refresh content=4;url=/approve><title>Verde Approve</title><style>body{background:#050807;color:#3dffa8;font-family:system-ui;display:grid;place-items:center;min-height:100vh;margin:0;text-align:center}h1{font-size:44px}</style></head><body><h1>"+msg+"</h1></body></html>"
+    return "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1,viewport-fit=cover'><meta http-equiv=refresh content=6;url=/approve><title>Verde Approve</title><style>*{box-sizing:border-box}html,body{margin:0;padding:0;overflow-x:hidden;background:#050807}body{color:#3dffa8;font-family:system-ui;display:grid;place-items:center;min-height:100dvh;text-align:center;border:0;outline:0}h1{font-size:44px}</style></head><body><h1>"+msg+"</h1></body></html>"
 
 def rsa_verify(mod_b64,exp_b64,sig_b64,msg):
     try:
@@ -86,11 +86,15 @@ TV_IP=os.environ.get("TV_IP","192.168.4.23"); VERDE_IPS={"192.168.4.26","100.86.
 TRUST_XFF=os.environ.get("NODE_TRUST_XFF","")=="1"  # mock tests only; NEVER enable in production
 sec_lock=threading.Lock(); sec_state={"tv_adb":None,"verde_adb":None,"seen_conn":set(),"alert_last":{}}
 def load_security():
-    d={"allowlist":{"name":"Samsung Galaxy A42 (only device)","lan_ips":["192.168.4.28"],"tailnet_ips":[],"macs":[],"learned_ips":[],"paired_device_ids":[]},"lockdown":False}
+    d={"allowlist":{"name":"Samsung Galaxy A42 (only device)","lan_ips":["192.168.4.28"],"tailnet_ips":["100.68.211.98"],"macs":[],"learned_ips":[],"paired_device_ids":[]},"lockdown":False}
     try:
         saved=json.load(open(SEC_FILE))
         if isinstance(saved,dict):
             d["allowlist"].update(saved.get("allowlist",{})); d["lockdown"]=bool(saved.get("lockdown",False))
+            for _ip in ("192.168.4.28",):
+                if _ip not in d["allowlist"].setdefault("lan_ips",[]): d["allowlist"]["lan_ips"].append(_ip)
+            for _ip in ("100.68.211.98",):
+                if _ip not in d["allowlist"].setdefault("tailnet_ips",[]): d["allowlist"]["tailnet_ips"].append(_ip)
     except Exception: pass
     return d
 def save_security(d):
@@ -219,6 +223,9 @@ def log_event(kind, detail):
     return line
 
 def alert(title, detail):
+    # threaded: a dead Samsung receiver must never stall pair/approve responses
+    threading.Thread(target=_alert_send,args=(title,detail),daemon=True).start()
+def _alert_send(title, detail):
     if not ALERT_URL: return
     body = json.dumps({"device": "OldPhoneNode", "type": "node_alert",
                        "title": title, "detail": detail, "ts": int(time.time())}).encode()
@@ -436,7 +443,7 @@ class Handler(BaseHTTPRequestHandler):
                 now=time.time()
                 with lock:
                     fails=[t for t in pair_fails.get(ip,[]) if now-t<300]; pair_fails[ip]=fails
-                if len(fails)>=5:
+                if len(fails)>=20:
                     intrusion("pair_request_rate_limited","high",ip,"Too many pairing requests from Samsung IP")
                     return self.send_body(429,json.dumps({"error":"too many pairing requests, wait 5 minutes"}))
                 dev=str(data.get("device_id","")); mod=str(data.get("pubkey_mod","")); exp=str(data.get("pubkey_exp",""))
@@ -455,7 +462,7 @@ class Handler(BaseHTTPRequestHandler):
                     pending_pair={"request_id":secrets.token_urlsafe(16),"approve_token":secrets.token_urlsafe(24),
                         "device_id":dev,"name":str(data.get("name","Galaxy A42 Verde Portal"))[:64],
                         "pubkey_mod":mod,"pubkey_exp":exp,"ip":ip,"requested_at":int(now),"expires":now+120,"status":"pending"}
-                    pair_fails.setdefault(ip,[]).append(now); pp=dict(pending_pair)
+                    pp=dict(pending_pair)
                 log_event("pair_request",dev[:8]+" "+ip+" fp "+pair_fp(mod))
                 intrusion("pair_request","medium",ip,"Pairing requested by Samsung "+dev[:8]+" - tap APPROVE on verde only if you initiated it")
                 alert("Verde pairing request","Tap APPROVE on verde to pair Samsung "+dev[:8]+" (expires 2 min)")
@@ -515,7 +522,7 @@ class Handler(BaseHTTPRequestHandler):
                         for f in ("lan_ips","tailnet_ips","learned_ips"):
                             if val in a[f]: a[f].remove(val)
                     if act=="reset_samsung_only":
-                        a.update({"lan_ips":["192.168.4.28"],"tailnet_ips":[],"macs":[],"learned_ips":[]})
+                        a.update({"lan_ips":["192.168.4.28"],"tailnet_ips":["100.68.211.98"],"macs":[],"learned_ips":[]})
                     save_security(d)
                 log_event("allowlist_change",act+" "+val+" by "+str(self.session_device())[:8])
                 return self.send_body(200,json.dumps({"ok":True,"allowlist":load_security()["allowlist"]}))
@@ -614,6 +621,11 @@ class Handler(BaseHTTPRequestHandler):
                 for k in [k for k,v in nonces.items() if v<time.time()]: nonces.pop(k,None)
                 nonces[nonce]=time.time()+120
             return self.send_body(200,json.dumps({"server_id":server_id(),"fingerprint":fingerprint(),"nonce":nonce,"expires_in":120}))
+        if path == "/approve/status":
+            if not allowed_ip(self.client_ip()):
+                return self.send_body(403,json.dumps({"error":"only verde / the Samsung"}))
+            with lock: pp=pair_cleanup()
+            return self.send_body(200,json.dumps({"pending":bool(pp and pp.get("status")=="pending")}))
         if path == "/approve":
             if not allowed_ip(self.client_ip()):
                 intrusion("approve_page_unknown","critical",self.client_ip(),"Approve screen opened from non-Samsung device - DENIED")

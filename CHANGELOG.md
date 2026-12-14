@@ -15,3 +15,8 @@
 - Single APPROVE button pairing: app auto-discovers verde and auto-requests pairing (or tap Pair); verde shows one huge APPROVE screen (device/name/key fingerprint/IP, 2-min expiry, one pending, Deny below); tap APPROVE -> app auto-completes RSA handshake/login. No token typing/clipboard/QR.
 - Server: /pair/request /pair/status /pair/approve /pair/deny + local-only /approve page (verde/Samsung allowlist only, one-time approve token, rate limit, intrusion alert + Samsung notification on request, full audit).
 - Samsung-only intrusion/lockdown, stable keystore, 4-part ship preserved; pairing/token preserved on update.
+## 1.2.1
+- FIX Pair button dead: blocking HTTP was called on Android main thread (NetworkOnMainThreadException, silently caught). http/httpBitmap now suspend on Dispatchers.IO. LAN-first endpoint order (tailnet fallback), busy guard against double-taps/concurrent auto-pair, visible requesting/waiting/denied/expired/failed status + retry label in pair card.
+- Server: Samsung LAN 192.168.4.28 + tailnet 100.68.211.98 seeded into allowlist and merged into saved security.json on every load (preserved across restart/install); successful pair requests no longer count toward rate limit (repeated taps locked pairing out).
+- Approve screen border glitch fixed: global box-sizing, margin/overflow-x reset, 100dvh, no outer border; waiting page polls /approve/status and reloads only when a request arrives (no 3s full-refresh flicker); pending page counts down in place.
+- Install/master scripts pkill old node_server.py before tmux restart so stale server cannot keep serving 401s.
