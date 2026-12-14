@@ -158,7 +158,6 @@ class CamService : Service() {
                                 req.set(CaptureRequest.JPEG_QUALITY, CamState.preset().second.toByte())
                                 req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                                 req.set(CaptureRequest.CONTROL_AE_LOCK, CamState.lockAeAf)
-                                req.set(CaptureRequest.CONTROL_AF_LOCK, CamState.lockAeAf)
                                 try { req.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, android.util.Range(CamState.effectiveFps(), CamState.effectiveFps())) } catch(e:Exception){}
                                 req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                                 s.setRepeatingRequest(req.build(), null, handler)

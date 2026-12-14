@@ -87,7 +87,7 @@ and requires a FRESH handshake + VerdeCam health/JPEG before declaring complete.
 VerdeCam binds localhost only; portal proxies camera after Samsung auth.
 No verde browser approve screen anywhere in the flow.
 
-## v1.7.0 camera latency boost
+## v1.7.1 camera latency boost
 - MJPEG stream in Portal (latest-frame only, no snapshot polling backlog), BOOST 640p/Q55/15fps, BALANCED 960p/Q70/10fps, QUALITY 720p/Q85/5fps toggle.
 - VerdeCam frame-drop throttle, TCP_NODELAY, wake lock, urgent-display thread, AE/AF lock option, fps/latency/mode readout.
 - Honest: no hardware overclock; thermal (>40C) and low-battery auto-throttle protects verde.

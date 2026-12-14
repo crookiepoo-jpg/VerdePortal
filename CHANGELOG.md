@@ -73,7 +73,7 @@
 - Portal app + web GUI: TV POWER / CHARGING and TV / LAN cards.
 - `scripts/tv-usb-charge-setup.sh`: one-command setup/verify + standby USB test. Software cannot force a dead TV USB port to supply power.
 
-## v1.7.0 camera latency boost
+## v1.7.1 camera latency boost
 - MJPEG stream in Portal (latest-frame only, no snapshot polling backlog), BOOST 640p/Q55/15fps, BALANCED 960p/Q70/10fps, QUALITY 720p/Q85/5fps toggle.
 - VerdeCam frame-drop throttle, TCP_NODELAY, wake lock, urgent-display thread, AE/AF lock option, fps/latency/mode readout.
 - Honest: no hardware overclock; thermal (>40C) and low-battery auto-throttle protects verde.
