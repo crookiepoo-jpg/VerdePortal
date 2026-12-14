@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Old-phone home node: camera snapshots + Wi-Fi signals, LAN only, token auth.
+"""Old-phone home node: VerdeCam proxy + Wi-Fi signals, LAN/tailnet, Samsung-only.
 Own device / own home monitoring. Termux stdlib only."""
 import base64, hashlib, hmac, re, json, os, secrets, socket, subprocess, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -72,6 +72,22 @@ def pair_cleanup():
         log_event("pair_expired",pending_pair.get("device_id","")[:8])
     return pending_pair
 def pair_fp(mod): return hashlib.sha256(mod.encode()).hexdigest()[:12]
+def canon_key(b64):
+    """Canonical unsigned big-endian Base64 (strip sign/leading zero bytes).
+    Fixes key mismatch when app/openssl encode the same modulus differently."""
+    try:
+        raw=base64.b64decode(str(b64 or ""),validate=False).lstrip(b"\x00") or b"\x00"
+        return base64.b64encode(raw).decode()
+    except Exception: return str(b64 or "")
+LAST_HS_FILE=os.path.join(BASE,"last_handshake.json")
+def record_handshake(dev,ip,via):
+    try:
+        os.makedirs(BASE,exist_ok=True)
+        json.dump({"device_id":dev,"ip":ip,"via":via,"ts":int(time.time()),"version":SERVER_VERSION},open(LAST_HS_FILE,"w"))
+    except OSError: pass
+def last_handshake():
+    try: return json.load(open(LAST_HS_FILE))
+    except Exception: return {}
 def _pair_finish(action,via):
     """Approve/deny current pending. Caller holds pair_lock. Returns (code,dict)."""
     global pending_pair
@@ -84,7 +100,7 @@ def _pair_finish(action,via):
         intrusion("pair_denied","high",pp["ip"],"Pairing DENIED via "+via+" for device "+pp["device_id"][:8])
         return 200,{"ok":True,"status":"denied","via":via}
     paired=load_paired()
-    paired[pp["device_id"]]={"name":pp["name"],"pubkey_mod":pp["pubkey_mod"],"pubkey_exp":pp["pubkey_exp"],"paired_at":int(time.time()),"revoked":False}
+    paired[pp["device_id"]]={"name":pp["name"],"pubkey_mod":canon_key(pp["pubkey_mod"]),"pubkey_exp":canon_key(pp["pubkey_exp"]),"paired_at":int(time.time()),"revoked":False}
     save_paired(paired)
     pp["status"]="approved"; pp["via"]=via; pending_pair=pp; _pair_save(pp)
     learn_ip(pp["ip"],pp["device_id"])
@@ -355,18 +371,6 @@ def lan_ip():
     except OSError:
         return "127.0.0.1"
 
-def cam_app_snapshot():
-    """Verde Portal camera mode (same app on verde) MJPEG/snapshot server :8789. Primary source."""
-    try:
-        import urllib.request
-        req = urllib.request.Request("http://127.0.0.1:8789/snapshot.jpg",
-                                     headers={"X-Cam-Token": TOKEN})
-        with urllib.request.urlopen(req, timeout=4) as r:
-            data = r.read()
-        return data if data[:2] == b"\xff\xd8" else None
-    except Exception:
-        return None
-
 def take_snapshot(camera="0"):
     """termux-camera-photo loop source. Honest rate: ~1 fps max, often slower."""
     # Adaptive rate limit: serve cached frame if <0.8s old (camera gets priority, not hammered).
@@ -375,8 +379,6 @@ def take_snapshot(camera="0"):
         with open(SNAP, "rb") as f: return f.read()
     if MOCK:
         data = MOCK_JPEG
-    elif cam_app_snapshot():
-        data = cam_app_snapshot()
     else:
         tmp = SNAP + ".tmp.jpg"
         rc, out, err = run(["termux-camera-photo", "-c", str(camera), tmp], timeout=30)
@@ -397,6 +399,44 @@ def take_snapshot(camera="0"):
             alert("Motion (snapshot diff)", "size ratio %.2f" % ratio)
     return data
 
+# --- v1.4 VerdeCam companion app (localhost only; node proxies after Samsung auth) ---
+CAM_PORT=int(os.environ.get("VERDECAM_PORT","8081")); cam_state={"online":False,"frame_age_s":None,"checked":0,"restarts":0,"last_restart":0}
+def cam_fetch(path,timeout=4):
+    with socket.create_connection(("127.0.0.1",CAM_PORT),timeout=timeout) as sk:
+        sk.sendall(("GET %s HTTP/1.0\r\nHost: localhost\r\n\r\n"%path).encode())
+        data=b""
+        while True:
+            chunk=sk.recv(65536)
+            if not chunk: break
+            data+=chunk
+            if len(data)>4_000_000: break
+    head,_,body=data.partition(b"\r\n\r\n")
+    code=int(head.split(b" ")[1]) if b" " in head else 0
+    return code,body
+def cam_health():
+    try:
+        code,body=cam_fetch("/health",3); j=json.loads(body) if code==200 else {}
+        cam_state.update(online=code==200 and bool(j.get("ok")),frame_age_s=j.get("frame_age_s"),checked=int(time.time()))
+        return cam_state["online"],j
+    except Exception:
+        cam_state.update(online=False,frame_age_s=None,checked=int(time.time())); return False,{}
+def cam_snapshot():
+    code,body=cam_fetch("/snapshot.jpg",5)
+    if code!=200 or not body.startswith(b"\xff\xd8"): raise RuntimeError("VerdeCam snapshot HTTP %s"%code)
+    return body
+def cam_watchdog_loop():
+    """Self-healing: VerdeCam down/stale -> relaunch its activity (rate-limited), log it."""
+    while True:
+        try:
+            ok,j=cam_health(); age=j.get("frame_age_s")
+            stale=ok and isinstance(age,(int,float)) and age>20
+            if (not ok or stale) and not MOCK and time.time()-cam_state["last_restart"]>60:
+                cam_state["last_restart"]=time.time(); cam_state["restarts"]+=1
+                log_event("verdecam_restart","online=%s frame_age=%s restart#%d"%(ok,age,cam_state["restarts"]))
+                subprocess.Popen(["am","start","-n","com.crookiepoo.verdecam/.MainActivity"],
+                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        except Exception as e: log_event("verdecam_watchdog_error",str(e))
+        time.sleep(20)
 def wifi_scan():
     if MOCK:
         return [{"ssid": "Henson", "bssid": "aa:bb:cc:dd:ee:ff", "rssi": -45, "frequency_mhz": 2437}]
@@ -461,11 +501,11 @@ h2{color:#3dffa8;margin:4px 0 12px}.grid{display:grid;grid-template-columns:repe
 button,a.btn{background:#12382a;color:#d8ffe9;border:1px solid #2a7a5c;border-radius:9px;padding:11px 14px;text-decoration:none;display:inline-block;margin:4px 2px}
 pre{white-space:pre-wrap;word-break:break-word;background:#07100c;border:1px solid #1d4d3a;border-radius:12px;padding:10px;max-height:240px;overflow:auto}
 .ok{color:#3dffa8}.bad{color:#ff6b6b}</style></head><body>
-<h2>VERDE NODE &middot; VPN + NETWORK + CAMERA</h2>
+<h2>VERDE NODE &middot; VPN + NETWORK + VERDECAM</h2>
 <div class=grid>
 <div class=card><div class=k>VPN / Tailnet</div><div class=v id=vpn>checking</div><div>100.86.112.88</div></div>
 <div class=card><div class=k>Network / LAN</div><div class=v id=lan>checking</div><div>192.168.4.26:8788</div></div>
-<div class=card><div class=k>Camera</div><div class=v id=cams>checking</div><div>snapshot ~1fps</div></div>
+<div class=card><div class=k>VerdeCam</div><div class=v id=cams>checking</div><div>app MJPEG/snapshot, self-healing</div></div>
 <div class=card><div class=k>Battery</div><div class=v id=batt>-</div><div id=uptime></div></div>
 <div class=card><div class=k>Intrusion alerts</div><div class=v id=sec>-</div><div>Samsung only</div></div>
 <div class=card><div class=k>Wi-Fi signals</div><div class=v id=wific>-</div><div id=motion></div></div>
@@ -477,7 +517,7 @@ pre{white-space:pre-wrap;word-break:break-word;background:#07100c;border:1px sol
 <img id=cam alt='verde camera snapshot'><pre id=out>loading...</pre>
 <script>
 const $=id=>document.getElementById(id);
-function snap(){$('cam').src='/snapshot?t='+Date.now();$('cam').onload=()=>{$('cams').textContent='LIVE';$('cams').className='v ok'};$('cam').onerror=()=>{$('cams').textContent='DOWN';$('cams').className='v bad'}}
+function snap(){$('cam').src='/camera/snapshot?t='+Date.now();$('cam').onload=()=>{$('cams').textContent='LIVE';$('cams').className='v ok'};$('cam').onerror=()=>{$('cams').textContent='DOWN';$('cams').className='v bad'}}
 async function j(u){let r=await fetch(u);if(r.status==401){location='/login';throw 0}return r.json()}
 async function show(u){try{$('out').textContent=JSON.stringify(await j('/'+u),null,1)}catch(e){}}
 async function all(){ // VPN + network + camera simultaneously
@@ -500,7 +540,7 @@ LOGIN = """<!doctype html><html><head><meta charset=utf-8>
 form{background:#0b1512;border:1px solid #1d4d3a;border-radius:14px;padding:24px;width:min(88vw,340px)}
 input,button{width:100%;box-sizing:border-box;padding:13px;margin:8px 0;border-radius:9px;border:1px solid #2a7a5c;background:#07100c;color:#d8ffe9}
 button{background:#12382a;font-weight:700}.err{color:#ff6b6b}</style></head><body>
-<form method=POST action=/login><h2>VERDE NODE LOGIN</h2><p>VPN / network / camera control. Authorized owner only.</p>
+<form method=POST action=/login><h2>VERDE NODE LOGIN</h2><p>VPN / network / VerdeCam control. Authorized owner only.</p>
 <p class=err>__ERR__</p><input type=password name=token placeholder='Node token / password' autocomplete=current-password autofocus>
 <button>Login</button></form></body></html>"""
 
@@ -575,7 +615,7 @@ class Handler(BaseHTTPRequestHandler):
                 paired=load_paired()
                 if paired.get(dev,{}).get("revoked"):
                     intrusion("pair_request_revoked","critical",ip,"Revoked device requested pairing "+dev[:8])
-                    return self.send_body(403,json.dumps({"error":"device revoked on verde"}))
+                    return self.send_body(403,json.dumps({"error":"device revoked on verde","code":"revoked"}))
                 with pair_lock:
                     pp=pair_cleanup()
                     if pp and pp.get("status")=="pending" and pp.get("device_id")!=dev:
@@ -589,11 +629,10 @@ class Handler(BaseHTTPRequestHandler):
                         "pubkey_mod":mod,"pubkey_exp":exp,"ip":ip,"requested_at":int(now),"expires":now+PAIR_TTL,"status":"pending"}
                     _pair_save(pending_pair); pp=dict(pending_pair)
                 log_event("pair_request",dev[:8]+" "+ip+" fp "+pair_fp(mod))
-                intrusion("pair_request","medium",ip,"Pairing requested by Samsung "+dev[:8]+" - approve on verde or via Samsung ADB script only if you initiated it")
-                alert("Verde pairing request","Tap APPROVE on verde to pair Samsung "+dev[:8]+" (expires %d min)"%(PAIR_TTL//60))
-                if not MOCK:
-                    try: subprocess.Popen(["am","start","-a","android.intent.action.VIEW","-d","http://127.0.0.1:%d/approve"%PORT],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-                    except Exception: pass
+                intrusion("pair_request","medium",ip,"Pairing requested by Samsung "+dev[:8]+" - auto-approved by Samsung master script only if you initiated it")
+                alert("Verde pairing request","Samsung "+dev[:8]+" pairing - master script auto-approves (expires %d min)"%(PAIR_TTL//60))
+                # v1.4: NO verde browser approve screen (never showed approved).
+                # Samsung master script auto-approves via /pair/approve-adb; CLI flag fallback.
                 return self.send_body(200,json.dumps({"ok":True,"status":"pending","request_id":pp["request_id"],"expires_in":PAIR_TTL,"approve_url":"/approve"}))
             if u.path=="/pair/approve-adb":
                 # Fallback: Samsung master script (physical Samsung + verified ADB to verde +
@@ -679,26 +718,33 @@ class Handler(BaseHTTPRequestHandler):
             dev=str(data.get("device_id","")); nonce=str(data.get("nonce",""))
             mod=str(data.get("pubkey_mod","")); exp=str(data.get("pubkey_exp",""))
             with lock: exp_t=nonces.pop(nonce,0)
+            mod=canon_key(mod); exp=canon_key(exp)
             if not dev or not mod or exp_t<time.time():
-                return self.send_body(401,json.dumps({"error":"challenge expired, retry"}))
+                return self.send_body(401,json.dumps({"error":"challenge expired, retry","code":"challenge_expired"}))
             paired=load_paired(); rec=paired.get(dev)
             if rec and rec.get("revoked"):
                 log_event("handshake_revoked_denied",dev[:8])
                 intrusion("revoked_device_handshake","critical",self.client_ip(),"Revoked device attempted Verde Portal handshake "+dev[:8])
-                return self.send_body(403,json.dumps({"error":"device revoked on verde"}))
+                return self.send_body(403,json.dumps({"error":"device revoked on verde","code":"revoked"}))
             proof=str(data.get("proof",""))
             proof_ok=bool(TOKEN and proof and hmac.compare_digest(proof,hmac.new(TOKEN.encode(),(nonce+"."+dev+"."+mod).encode(),hashlib.sha256).hexdigest()))
             sig_ok=rsa_verify(mod,exp,str(data.get("signature","")),(nonce+"."+dev+"."+server_id()).encode())
-            known_key=bool(rec and hmac.compare_digest(str(rec.get("pubkey_mod","")),mod))
+            known_key=bool(rec and hmac.compare_digest(canon_key(rec.get("pubkey_mod","")),mod))
             if proof_ok:
                 paired[dev]={"name":str(data.get("name","device"))[:64],"pubkey_mod":mod,"pubkey_exp":exp,"paired_at":int(time.time()),"revoked":False}
                 save_paired(paired); log_event("handshake_paired",dev[:8]+" "+self.client_ip())
             elif not (known_key and sig_ok):
-                log_event("handshake_denied",dev[:8]+" "+self.client_ip())
-                intrusion("handshake_denied","high" if not allowed_ip(self.client_ip()) else "medium",self.client_ip(),"Failed Verde Portal handshake (not the paired Samsung key) device "+dev[:8])
-                return self.send_body(401,json.dumps({"error":"pairing required: scan QR or enter token once"}))
+                reason="unknown_device" if not rec else ("key_mismatch" if not known_key else "bad_signature")
+                log_event("handshake_denied",dev[:8]+" "+self.client_ip()+" "+reason)
+                intrusion("handshake_denied","high" if not allowed_ip(self.client_ip()) else "medium",self.client_ip(),"Failed Verde Portal handshake ("+reason+") device "+dev[:8]+" - app self-heals by re-pairing")
+                return self.send_body(401,json.dumps({"error":"pairing required ("+reason+"): app will re-pair, master script auto-approves","code":reason}))
             else:
                 log_event("handshake_ok",dev[:8]+" "+self.client_ip())
+            record_handshake(dev,self.client_ip(),"token-proof" if proof_ok else "signature")
+            try:
+                paired=load_paired()
+                if dev in paired: paired[dev]["last_seen"]=int(time.time()); paired[dev]["last_ip"]=self.client_ip(); save_paired(paired)
+            except Exception: pass
             learn_ip(self.client_ip(),dev)
             sid=secrets.token_urlsafe(32)
             with lock: sessions[sid]={"exp":time.time()+SESSION_TTL,"device":dev}
@@ -768,6 +814,14 @@ class Handler(BaseHTTPRequestHandler):
                     "name":pp["name"],"ip":pp["ip"],"fingerprint":pair_fp(pp["pubkey_mod"]),
                     "expires_in":max(0,int(pp["expires"]-time.time()))}))
             return self.send_body(200,json.dumps({"pending":False,"status":(pp or {}).get("status","none")}))
+        if path == "/handshake/last":
+            if not allowed_ip(self.client_ip()) or self.client_ip() in VERDE_IPS:
+                intrusion("handshake_last_unknown","critical",self.client_ip(),"Last-handshake check from non-Samsung device")
+                return self.send_body(403,json.dumps({"error":"only the Samsung"}))
+            if not (TOKEN and hmac.compare_digest(self.headers.get("X-Node-Token",""),TOKEN)):
+                return self.send_body(401,json.dumps({"error":"node token required"}))
+            return self.send_body(200,json.dumps({"last":last_handshake(),"version":SERVER_VERSION,
+                "devices":[{"device_id":k,"name":v.get("name"),"revoked":bool(v.get("revoked")),"last_seen":v.get("last_seen"),"last_ip":v.get("last_ip"),"key_fp":pair_fp(canon_key(v.get("pubkey_mod","")))} for k,v in load_paired().items()]}))
         if path == "/approve":
             if not allowed_ip(self.client_ip()):
                 intrusion("approve_page_unknown","critical",self.client_ip(),"Approve screen opened from non-Samsung device - DENIED")
@@ -828,8 +882,33 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/":
                 return self.send_body(200, PAGE, "text/html; charset=utf-8")
-            if path == "/snapshot":
-                return self.send_body(200, take_snapshot(q.get("camera", ["0"])[0]), "image/jpeg")
+            if path == "/camera/health":
+                ok,j=cam_health()
+                return self.send_body(200,json.dumps({"ok":ok,"source":"VerdeCam" if ok else "offline","frame_age_s":j.get("frame_age_s"),"restarts":cam_state["restarts"],"version":SERVER_VERSION}))
+            if path in ("/snapshot","/camera/snapshot"):
+                try: return self.send_body(200, cam_snapshot(), "image/jpeg")
+                except Exception as e:
+                    log_event("verdecam_snapshot_fallback",str(e))
+                    return self.send_body(200, take_snapshot(q.get("camera", ["0"])[0]), "image/jpeg")
+            if path == "/camera/stream":
+                # MJPEG relay from VerdeCam localhost; Samsung session already verified above.
+                try:
+                    upstream=socket.create_connection(("127.0.0.1",CAM_PORT),timeout=5)
+                    upstream.sendall(b"GET /stream.mjpg HTTP/1.0\r\nHost: localhost\r\n\r\n")
+                    buf=b""
+                    while b"\r\n\r\n" not in buf: buf+=upstream.recv(4096)
+                    head,_,rest=buf.partition(b"\r\n\r\n")
+                    if b" 200" not in head.split(b"\r\n")[0]: raise RuntimeError("VerdeCam stream unavailable")
+                    self.send_response(200); self.send_header("Content-Type","multipart/x-mixed-replace; boundary=verdecamframe")
+                    self.send_header("Cache-Control","no-store"); self.end_headers()
+                    if rest: self.wfile.write(rest)
+                    while True:
+                        chunk=upstream.recv(65536)
+                        if not chunk: break
+                        self.wfile.write(chunk); self.wfile.flush()
+                    upstream.close(); return
+                except Exception as e:
+                    return self.send_body(502,json.dumps({"error":"VerdeCam stream down: "+str(e),"code":"camera_down"}))
             if path == "/wifi":
                 nets = wifi_scan()
                 with lock: state["wifi"] = nets
@@ -855,8 +934,7 @@ class Handler(BaseHTTPRequestHandler):
                           "bssids_seen_total": len(state["wifi_seen"])}
                 evs=sec_events(100)
                 st.update({"version":SERVER_VERSION,"security":{"unacked":sum(1 for e in evs if not e.get("acked")),"lockdown":load_security()["lockdown"],"tv_adb_open":sec_state["tv_adb"],"verde_adb_tcp":sec_state["verde_adb"],"allowlist_name":load_security()["allowlist"].get("name")},"ip": lan_ip(), "port": PORT, "battery": battery(),
-                           "ip_webcam_mjpeg": ip_webcam_url(),
-                           "snapshot_url": "/snapshot", "stream_note": "Verde Portal camera mode :8789 MJPEG primary; /snapshot proxies it"})
+                           "camera": {"source":"VerdeCam","online":cam_state["online"],"frame_age_s":cam_state["frame_age_s"],"restarts":cam_state["restarts"],"snapshot_url":"/camera/snapshot","stream_url":"/camera/stream"}})
                 return self.send_body(200, json.dumps(st))
             return self.send_body(404, json.dumps({"error": "not found"}))
         except Exception as e:
@@ -871,6 +949,7 @@ def main():
     threading.Thread(target=scan_loop, daemon=True).start()
     threading.Thread(target=security_loop, daemon=True).start()
     threading.Thread(target=pair_flag_loop, daemon=True).start()
+    threading.Thread(target=cam_watchdog_loop, daemon=True).start()
     log_event("start", "port %d ip %s" % (PORT, lan_ip()))
     print("oldphone-node http://%s:%d/  (token required)" % (lan_ip(), PORT))
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

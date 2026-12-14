@@ -80,7 +80,7 @@ for n in $(seq 1 $MAX); do
     printf '\033[1;32mBUILD PASSED\033[0m  run %s\n' "$ID"
     notify "Build passed"; tag_release; cleanup
     rm -rf ~/downloads/verde-apk; gh run download "$ID" -n verde-portal-release -D ~/downloads/verde-apk 2>/dev/null
-    APK=$(find ~/downloads/verde-apk -name '*.apk' | head -1)
+    APK=$(find ~/downloads/verde-apk -name 'app-release.apk' | head -1); [ -n "$APK" ] || APK=$(find ~/downloads/verde-apk -name '*.apk' ! -name 'verdecam*' | head -1)
     if [ -n "$APK" ]; then echo "APK: $APK"; command -v termux-open >/dev/null && termux-open "$APK"; echo "Install it, then: bash ~/downloads/verde-portal/scripts/install-portal.sh"; fi
     exit 0
   fi

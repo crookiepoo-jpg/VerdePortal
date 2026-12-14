@@ -12,6 +12,12 @@ class HandshakeTest {
     @Test fun samsungOnlyEndpoints() {
         assertTrue(Endpoints.ALL.none { it.contains("192.168.4.23") }) // TV never a portal endpoint
     }
+    @Test fun canonStripsSignByte() {
+        // BigInteger with top bit set encodes a leading 0x00 sign byte; canonical form strips it
+        val v = java.math.BigInteger(byteArrayOf(0, -128, 1, 2))
+        assertEquals(java.util.Base64.getEncoder().encodeToString(byteArrayOf(-128, 1, 2)), canonB64(v))
+        assertEquals(canonB64(java.math.BigInteger("65537")), canonB64(java.math.BigInteger(byteArrayOf(0, 1, 0, 1))))
+    }
     @Test fun hmacKnownVector() {
         // RFC 4231-style known answer for HMAC-SHA256("key", quick brown fox)
         assertEquals("f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8",

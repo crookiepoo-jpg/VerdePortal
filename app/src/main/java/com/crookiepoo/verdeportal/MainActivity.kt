@@ -54,6 +54,13 @@ object Endpoints {
     val ALL = listOf("http://192.168.4.26:8788", "http://100.86.112.88:8788") // LAN first at home, tailnet when away
     fun label(base: String) = if (base.contains("100.86")) "TAILNET / VPN" else "HOME LAN"
 }
+/** Canonical unsigned big-endian Base64: strip BigInteger sign byte so encoding never varies. */
+fun canonB64(v: java.math.BigInteger): String {
+    var b = v.toByteArray(); while (b.size > 1 && b[0].toInt() == 0) b = b.copyOfRange(1, b.size)
+    return Base64.encodeToString(b, Base64.NO_WRAP)
+}
+fun errText(e: Exception): String = (e.javaClass.simpleName + ": " + (e.message ?: "no detail")).take(180)
+class HandshakeDenied(val code: String, msg: String) : Exception(msg)
 fun hmacHex(key: String, msg: String): String {
     val mac = Mac.getInstance("HmacSHA256"); mac.init(SecretKeySpec(key.toByteArray(), "HmacSHA256"))
     return mac.doFinal(msg.toByteArray()).joinToString("") { "%02x".format(it) }
@@ -61,7 +68,15 @@ fun hmacHex(key: String, msg: String): String {
 
 class Store(ctx: Context) {
     private val p = ctx.getSharedPreferences("verde", Context.MODE_PRIVATE)
-    val deviceId: String get() = p.getString("device_id", null) ?: UUID.randomUUID().toString().also { p.edit().putString("device_id", it).apply() }
+    private var cachedId: String? = null
+    val deviceId: String get() = cachedId ?: (p.getString("device_id", null) ?: UUID.randomUUID().toString().also {
+        p.edit().putString("device_id", it).commit()  // commit, not apply: id must survive process death/reinstall-update
+    }).also { cachedId = it }
+    fun newDeviceId(): String { val id = UUID.randomUUID().toString(); p.edit().putString("device_id", id).commit(); cachedId = id; return id }
+    fun resetIdentity() { // revoked device or dead Keystore key: fresh id + fresh RSA key, then re-pair
+        try { KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry("verde_device") } catch (e: Exception) {}
+        clearPairing(); newDeviceId()
+    }
     var fingerprint: String? get() = p.getString("fingerprint", null); set(v) = p.edit().putString("fingerprint", v).apply()
     var paired: Boolean get() = p.getBoolean("paired", false); set(v) = p.edit().putBoolean("paired", v).apply()
     fun saveToken(token: String) {
@@ -76,7 +91,7 @@ class Store(ctx: Context) {
         val c = Cipher.getInstance("AES/GCM/NoPadding"); c.init(Cipher.DECRYPT_MODE, aesKey(), GCMParameterSpec(128, iv))
         String(c.doFinal(ct))
     } catch (e: Exception) { null }
-    fun clearPairing() { p.edit().remove("tok_iv").remove("tok_ct").remove("fingerprint").putBoolean("paired", false).apply() }
+    fun clearPairing() { p.edit().remove("tok_iv").remove("tok_ct").remove("fingerprint").putBoolean("paired", false).commit() }
     private fun aesKey(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (ks.getEntry("verde_token", null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
@@ -116,9 +131,9 @@ suspend fun http(method: String, url: String, cookie: String? = null, json: Stri
     val setCookie = c.headerFields["Set-Cookie"]?.firstOrNull()?.substringBefore(";")
     c.disconnect(); Net(code, body, setCookie)
 }
-suspend fun httpBitmap(url: String, cookie: String, token: String? = null): Bitmap? = withContext(Dispatchers.IO) {
+suspend fun httpBitmap(url: String, cookie: String): Bitmap? = withContext(Dispatchers.IO) {
     val c = URL(url).openConnection() as HttpURLConnection
-    c.connectTimeout = 6000; c.readTimeout = 9000; c.setRequestProperty("Cookie", cookie); if (token != null) c.setRequestProperty("X-Cam-Token", token)
+    c.connectTimeout = 6000; c.readTimeout = 9000; c.setRequestProperty("Cookie", cookie)
     if (c.responseCode != 200) { c.disconnect(); return@withContext null }
     val bmp = BitmapFactory.decodeStream(c.inputStream); c.disconnect(); bmp
 }
@@ -135,19 +150,14 @@ class MainActivity : ComponentActivity() {
     private var pairToken = mutableStateOf<String?>(null)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        pairToken.value = intent?.data?.getQueryParameter("token")
-        intent?.getStringExtra("cam_token")?.let {
-            getSharedPreferences("verde", MODE_PRIVATE).edit().putString("cam_token", it).putBoolean("cam_mode", true).apply()
-        }
-        val camMode = CamDetect.isCameraDevice(this, intent?.getBooleanExtra("cam_mode", false) == true)
+        pairToken.value = intent?.data?.getQueryParameter("token") ?: if (intent?.data?.host == "connect") "" else null
         if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7)
-        if (camMode) requestPermissions(arrayOf(android.Manifest.permission.CAMERA), 8)
-        else AlertService.start(this)
-        setContent { if (camMode) CameraScreen() else Portal(pairToken) }
+        AlertService.start(this)
+        setContent { Portal(pairToken) }
     }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent); setIntent(intent)
-        pairToken.value = intent.data?.getQueryParameter("token")
+        pairToken.value = intent.data?.getQueryParameter("token") ?: if (intent.data?.host == "connect") "" else null
     }
 }
 
@@ -168,17 +178,20 @@ fun Portal(pairToken: MutableState<String?>) {
 
     suspend fun handshake(base: String, token: String?): Pair<String, JSONObject> {
         val ch = http("GET", "$base/handshake/challenge?device_id=${store.deviceId}", timeout = 4000)
-        if (ch.code != 200) throw Exception("challenge ${ch.code}")
+        if (ch.code != 200) throw Exception("challenge HTTP ${ch.code}: ${ch.body.take(100)}")
         val cj = JSONObject(ch.body); val nonce = cj.getString("nonce"); val serverId = cj.getString("server_id")
         val pub = store.rsaPublic()
-        val mod = Base64.encodeToString(pub.modulus.toByteArray(), Base64.NO_WRAP)
-        val exp = Base64.encodeToString(pub.publicExponent.toByteArray(), Base64.NO_WRAP)
+        val mod = canonB64(pub.modulus); val exp = canonB64(pub.publicExponent)
         val body = JSONObject().put("device_id", store.deviceId).put("name", "Galaxy A42 Verde Portal")
             .put("pubkey_mod", mod).put("pubkey_exp", exp).put("nonce", nonce)
             .put("signature", store.sign("$nonce.${store.deviceId}.$serverId"))
         if (token != null) body.put("proof", hmacHex(token, "$nonce.${store.deviceId}.$mod"))
         val r = http("POST", "$base/handshake", json = body.toString(), timeout = 5000)
-        if (r.code != 200) throw Exception(JSONObject(r.body).optString("error", "handshake ${r.code}"))
+        if (r.code != 200) {
+            val j = runCatching { JSONObject(r.body) }.getOrNull()
+            throw HandshakeDenied(j?.optString("code", "http_${r.code}") ?: "http_${r.code}",
+                "handshake HTTP ${r.code} " + (j?.optString("error") ?: r.body.take(120)))
+        }
         val ck = r.cookie ?: throw Exception("no session issued")
         return ck to JSONObject(r.body)
     }
@@ -209,8 +222,7 @@ fun Portal(pairToken: MutableState<String?>) {
                 if (health.code != 200) { lastErr = "${Endpoints.label(base)} health HTTP ${health.code}"; continue }
                 ui = ui.copy(phase = "PAIRING", base = base, detail = "Verde found on ${Endpoints.label(base)} — sending pair request…")
                 val pub = store.rsaPublic()
-                val mod = Base64.encodeToString(pub.modulus.toByteArray(), Base64.NO_WRAP)
-                val exp = Base64.encodeToString(pub.publicExponent.toByteArray(), Base64.NO_WRAP)
+                val mod = canonB64(pub.modulus); val exp = canonB64(pub.publicExponent)
                 val req = http("POST", "$base/pair/request", timeout = 5000, json = JSONObject()
                     .put("device_id", store.deviceId).put("name", "Galaxy A42 Verde Portal")
                     .put("pubkey_mod", mod).put("pubkey_exp", exp).toString())
@@ -222,7 +234,7 @@ fun Portal(pairToken: MutableState<String?>) {
                 while (System.currentTimeMillis() < deadline) {
                     val left = ((deadline - System.currentTimeMillis()) / 1000).coerceAtLeast(0)
                     ui = ui.copy(phase = "WAITING APPROVAL", base = base,
-                        detail = "Request LIVE via ${Endpoints.label(base)} — tap ✓ APPROVE on verde, or run verde-complete.sh on this Samsung to auto-approve. ${left}s left.")
+                        detail = "Request LIVE via ${Endpoints.label(base)} — waiting AUTO-APPROVE by verde-complete.sh on this Samsung (no verde screen needed). ${left}s left.")
                     delay(pollMs); pollMs = minOf(pollMs * 3 / 2 + 250, 4000L)
                     val st = try { http("GET", "$base/pair/status?device_id=${store.deviceId}&request_id=$rid", timeout = 4000) }
                         catch (e: Exception) {
@@ -241,7 +253,7 @@ fun Portal(pairToken: MutableState<String?>) {
                                 try {
                                     val (ck, hs) = handshake(base, null)
                                     if (finishLive(base, ck, hs)) return else return
-                                } catch (e: Exception) { hsErr = e.message ?: "handshake failed"; delay(1500L * attempt) }
+                                } catch (e: Exception) { hsErr = errText(e); delay(1500L * attempt) }
                             }
                             ui = ui.copy(phase = "PAIRING FAILED", detail = "Approved on verde but handshake failed 3x: $hsErr. Tap Pair to retry.")
                             return
@@ -257,7 +269,7 @@ fun Portal(pairToken: MutableState<String?>) {
                     }
                 }
                 ui = ui.copy(phase = "PAIRING EXPIRED", detail = "No approval in ${ttl / 60} minutes. Tap Pair again."); return
-            } catch (e: Exception) { lastErr = "${Endpoints.label(base)}: ${e.message}" }
+            } catch (e: Exception) { lastErr = "${Endpoints.label(base)}: ${errText(e)}" }
         }
         ui = ui.copy(phase = "PAIRING FAILED", detail = "Pair failed — $lastErr. Check verde node is up, then tap Pair to retry.")
     }
@@ -269,25 +281,35 @@ fun Portal(pairToken: MutableState<String?>) {
     }
 
     suspend fun connect(tokenOverride: String? = null) {
-        ui = ui.copy(phase = "CONNECTING", detail = "Home LAN first, tailnet fallback…", mismatch = false)
+        ui = ui.copy(phase = "CONNECTING", detail = "Auto-login: HOME LAN first, tailnet fallback… device ${store.deviceId.take(8)}", mismatch = false)
         val token = tokenOverride ?: store.token()
-        var lastErr = "verde unreachable"
+        var lastErr = "verde unreachable"; var denied: String? = null
         for (base in Endpoints.ALL) {
             try {
                 val health = http("GET", "$base/health", timeout = 3500)
-                if (health.code != 200) { lastErr = "${Endpoints.label(base)} health ${health.code}"; continue }
+                if (health.code != 200) { lastErr = "${Endpoints.label(base)} health HTTP ${health.code}"; continue }
                 val (ck, hs) = handshake(base, token)
-                finishLive(base, ck, hs, tokenOverride)
-                return
-            } catch (e: Exception) { lastErr = "${Endpoints.label(base)}: ${e.message}" }
+                if (finishLive(base, ck, hs, tokenOverride)) return
+                denied = "fingerprint_mismatch"; lastErr = ui.detail; break  // re-pair below, never dead-end
+            } catch (e: HandshakeDenied) {
+                denied = e.code; lastErr = "${Endpoints.label(base)}: ${errText(e)}"
+                if (e.code == "challenge_expired") continue
+                break  // unknown/key-mismatch/revoked: re-pairing fixes it, other endpoint would deny too
+            } catch (e: Exception) { lastErr = "${Endpoints.label(base)}: ${errText(e)}" }
         }
-        if (!store.paired && tokenOverride == null) { pairWithApprove(); return }
-        ui = ui.copy(phase = if (store.paired) "OFFLINE" else "PAIRING REQUIRED", detail = lastErr)
+        if (tokenOverride != null) { ui = ui.copy(phase = "PAIRING FAILED", detail = "Token pairing failed — $lastErr"); return }
+        // SELF-HEAL: any denial (stale registry, key mismatch, revoked, fingerprint change,
+        // never paired) clears the stale paired flag and auto-requests pairing.
+        // verde-complete.sh auto-approves via ADB; no verde browser screen involved.
+        if (denied == "revoked") store.resetIdentity() else if (denied != null) store.clearPairing()
+        ui = ui.copy(paired = false, phase = "RE-PAIRING",
+            detail = "Auto-login denied (${denied ?: "unreachable"}: $lastErr) — self-healing: requesting pairing, master script auto-approves.")
+        pairWithApprove()
     }
 
     LaunchedEffect(tick) { connect() }
     LaunchedEffect(pairToken.value) {
-        pairToken.value?.let { t -> connect(t); pairToken.value = null }
+        pairToken.value?.let { t -> connect(t.ifEmpty { null }); pairToken.value = null }
     }
     LaunchedEffect(ui.base, cookie) {
         val base = ui.base; val ck = cookie ?: return@LaunchedEffect
@@ -299,11 +321,7 @@ fun Portal(pairToken: MutableState<String?>) {
                 val ev = async(Dispatchers.IO) { http("GET", "$base/events", ck) }
                 val se = async(Dispatchers.IO) { http("GET", "$base/security/events", ck) }
                 val al = async(Dispatchers.IO) { http("GET", "$base/security/allowlist", ck) }
-                val bm = async(Dispatchers.IO) {
-                    val camBase = base.replace(":8788", ":8789")
-                    httpBitmap("$camBase/snapshot.jpg?t=${System.currentTimeMillis()}", ck, store.token())
-                        ?: httpBitmap("$base/snapshot?t=${System.currentTimeMillis()}", ck)
-                }
+                val bm = async(Dispatchers.IO) { httpBitmap("$base/camera/snapshot?t=${System.currentTimeMillis()}", ck) }
                 val s = st.await(); val w = wf.await(); val e = ev.await(); val b = bm.await(); val sec = se.await(); val allow = al.await()
                 if (s.code == 401) { cookie = null; connect(); break }
                 ui = ui.copy(
@@ -315,10 +333,7 @@ fun Portal(pairToken: MutableState<String?>) {
                     secUnacked = if (sec.code == 200) JSONObject(sec.body).optInt("unacked", 0) else ui.secUnacked,
                     lockdown = if (sec.code == 200) JSONObject(sec.body).optBoolean("lockdown", false) else ui.lockdown,
                     allowlist = if (allow.code == 200) JSONObject(allow.body).optJSONObject("allowlist")?.toString() ?: ui.allowlist else ui.allowlist)
-            } catch (e: Exception) {
-                ui = ui.copy(detail = "Reconnecting… poll failed: ${e.message} (auto endpoint switch LAN/tailnet)")
-                cookie = null; delay(2000); connect(); break
-            }
+            } catch (e: Exception) { ui = ui.copy(detail = "Poll: ${errText(e)}") }
             delay(2500)
         }
     }
@@ -327,7 +342,7 @@ fun Portal(pairToken: MutableState<String?>) {
         Column(Modifier.fillMaxSize().background(Bg).verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Column { Text("VERDE PORTAL", fontSize = 26.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-                    Text("HOME NODE · CAMERA · SIGNALS", color = Dim, fontSize = 11.sp, letterSpacing = 2.sp) }
+                    Text("HOME NODE · VERDECAM · SIGNALS", color = Dim, fontSize = 11.sp, letterSpacing = 2.sp) }
                 Pill(ui.phase, if (ui.phase == "LIVE") Mint else if (ui.phase == "WARNING") Red else Amber)
             }
             Text(ui.detail, color = Dim, fontSize = 13.sp)
@@ -336,12 +351,10 @@ fun Portal(pairToken: MutableState<String?>) {
             Box(Modifier.fillMaxWidth().aspectRatio(4f / 3f).clip(RoundedCornerShape(16.dp)).background(Panel).border(1.dp, Line, RoundedCornerShape(16.dp)), contentAlignment = Alignment.Center) {
                 val bmp = ui.bitmap
                 if (bmp != null) Image(bmp.asImageBitmap(), "Verde camera", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                else Text(if (ui.phase == "LIVE") "CAMERA LOADING…" else "CAMERA OFFLINE", color = Dim, letterSpacing = 2.sp)
-                Text("● LIVE SNAPSHOT", color = Mint, fontSize = 11.sp, modifier = Modifier.align(Alignment.TopStart).padding(12.dp))
+                else Text(if (ui.phase == "LIVE") "VERDECAM STARTING…" else "CAMERA WAITING FOR LOGIN", color = Dim, letterSpacing = 2.sp)
+                Text(if (ui.bitmap != null && ui.phase == "LIVE") "● VERDECAM LIVE" else "● VERDECAM", color = Mint, fontSize = 11.sp, modifier = Modifier.align(Alignment.TopStart).padding(12.dp))
             }
 
-            Text(if (ui.bitmap != null) "CAMERA LIVE · ${Endpoints.label(ui.base)} · auto-reconnect on" else "CAMERA searching… auto-detect LAN/tailnet, watchdog reconnecting",
-                color = if (ui.bitmap != null) Mint else Amber, fontSize = 12.sp, fontWeight = FontWeight.Bold)
             val st = ui.status; val bat = st?.optJSONObject("battery")
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 CardBox("VPN / TAILNET", if (ui.base.contains("100.86")) "CONNECTED" else "STANDBY", "100.86.112.88:8788", Modifier.weight(1f))
@@ -358,10 +371,10 @@ fun Portal(pairToken: MutableState<String?>) {
 
             if (!ui.paired || ui.phase == "PAIRING REQUIRED" || ui.mismatch) {
                 Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Panel).border(1.dp, Line, RoundedCornerShape(16.dp)).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("PAIR THIS PHONE — ONE APPROVE TAP", fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-                    Text("Tap Pair below, then tap the single huge APPROVE button on verde. This phone auto-completes the handshake and logs in — no token typing, clipboard or QR. Request expires in 5 minutes; only this Samsung can request or approve. If the verde screen misbehaves, verde-complete.sh on this Samsung auto-approves via ADB.", color = Dim, fontSize = 13.sp)
+                    Text("PAIR THIS PHONE — AUTO-APPROVE", fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+                    Text("Tap Pair, then verde-complete.sh on this Samsung auto-approves via ADB and this phone logs in by itself. No verde browser screen, no token typing. Only this Samsung can request or approve.", color = Dim, fontSize = 13.sp)
                     Button(onClick = { scope.launch { pairWithApprove() } }, enabled = !pairing, modifier = Modifier.fillMaxWidth().height(64.dp)) {
-                        Text(when { ui.phase == "WAITING APPROVAL" -> "WAITING — TAP APPROVE ON VERDE"; pairing -> "PAIRING…"; ui.phase == "PAIRING FAILED" -> "↻ RETRY PAIR — APPROVE ON VERDE"; else -> "▶ PAIR — APPROVE ON VERDE" }, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                        Text(when { ui.phase == "WAITING APPROVAL" -> "WAITING AUTO-APPROVE…"; pairing -> "PAIRING…"; ui.phase == "PAIRING FAILED" -> "↻ RETRY PAIR — AUTO-APPROVE"; else -> "▶ PAIR — AUTO-APPROVE" }, fontSize = 17.sp, fontWeight = FontWeight.Bold)
                     }
                     Text(ui.phase + " — " + ui.detail, color = if (ui.phase.contains("FAILED") || ui.phase.contains("DENIED")) Red else Amber, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                     Text("Fallback only (QR/token):", color = Dim, fontSize = 12.sp)

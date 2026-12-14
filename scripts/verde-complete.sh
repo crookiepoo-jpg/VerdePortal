@@ -4,8 +4,9 @@
 # Does: verify zip/version -> 4-part ship if needed -> install APK -> push server to verde via ADB
 #       -> rotate exposed token (never printed) -> add Samsung tailnet IP to verde allowlist
 #       -> restart node -> verify health LAN+tailnet -> approve endpoint 200 from Samsung
-#       -> simulated pair test -> open app -> ONE Pair tap (Samsung) -> script AUTO-APPROVES via ADB fallback
-#       -> verify paired handshake/status/security -> intrusion denied test -> summary.
+#       -> simulated pair test -> open app -> FRESH handshake proof (stale registry never counts)
+#       -> ADB auto-approve re-pair / token fallback -> install VerdeCam on verde + verify camera
+#       -> verify status/security/intrusion denied -> summary. No verde browser approve screen.
 # Idempotent: rerun any time. Fails loud naming the step. Token is never printed; clipboard cleared.
 # Options: --self-test (offline logic check) | --no-ship | --no-rotate | --skip-pair-wait
 set -u
@@ -208,7 +209,7 @@ for d in dumpsys /system/bin/dumpsys; do
   [ -n "$INSTALLED" ] && break
 done
 [ -n "$INSTALLED" ] || INSTALLED=$(cat "$MARKER" 2>/dev/null || true)
-APK=$(find "$DL/verde-apk" -name '*.apk' 2>/dev/null | head -1)
+APK=$(find "$DL/verde-apk" -name 'app-release.apk' 2>/dev/null | head -1); [ -n "$APK" ] || APK=$(find "$DL/verde-apk" -name '*.apk' ! -name 'verdecam*' 2>/dev/null | head -1)
 NEED_SHIP=0
 REPOVER=$(cat "$REPO/version.txt" 2>/dev/null | tr -d ' \r\n')
 if [ -n "$INSTALLED" ] && version_ge "$INSTALLED" "$ZIPVER"; then
@@ -235,7 +236,7 @@ if [ "$NEED_SHIP" = 1 ]; then
   cp "$REPO/scripts/ship.sh" "$HOME/ship.sh" || die "copy ship.sh failed"
   echo "  Running exact SecMon 4-part ship ([1/4] Unpacking -> [2/4] Committing -> [3/4] Pushing -> [4/4] Building)..."
   bash "$HOME/ship.sh" || die "4-part ship/build failed - see output above / ~/verde-portal-errors.txt"
-  APK=$(find "$DL/verde-apk" -name '*.apk' 2>/dev/null | head -1)
+  APK=$(find "$DL/verde-apk" -name 'app-release.apk' 2>/dev/null | head -1); [ -n "$APK" ] || APK=$(find "$DL/verde-apk" -name '*.apk' ! -name 'verdecam*' 2>/dev/null | head -1)
   [ -n "$APK" ] || die "build passed but no APK in $DL/verde-apk"
   ok "BUILD PASSED, APK ready"
 fi
@@ -436,58 +437,91 @@ else
   die "simulated pair test FAILED: $SIMOUT - approval path is broken, do not proceed. Check /version is v$ZIPVER and token sync step passed, then rerun."
 fi
 
-# ---------- 7. Already paired? ----------
-step "7/10 Pairing state"
+# ---------- 7. Pairing registry (info only: stale records do NOT prove app LIVE) ----------
+step "7/10 Pairing registry + fresh app handshake check"
 auth_get() { curl -s -m 5 -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_LAN:$PORT$1" 2>/dev/null; }
 auth_get_tail() { curl -s -m 15 -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_TAIL:$PORT$1" 2>/dev/null; }
 paired_count() { auth_get /handshake/devices | python3 -c 'import json,sys
 try: d=json.load(sys.stdin); print(sum(1 for x in d.get("devices",[]) if not x.get("revoked")))
 except Exception: print(0)' 2>/dev/null; }
+last_hs() { auth_get /handshake/last; }
+last_hs_ts() { last_hs | python3 -c 'import json,sys
+try: print(int(json.load(sys.stdin).get("last",{}).get("ts",0)))
+except Exception: print(0)' 2>/dev/null; }
 PC=$(paired_count); PC=${PC:-0}
-if [ "$PC" -ge 1 ] 2>/dev/null; then ok "already paired ($PC device) - signature auto-login, no taps needed"; ALREADY=1; else ALREADY=0; ok "not paired yet - one Pair tap + one Approve tap next"; fi
+ok "paired registry: $PC non-revoked device(s) (may include stale records - fresh handshake below is the proof)"
+echo "  Registry/last handshake: $(last_hs | head -c 300)"
 
-# ---------- 8. Open app + approve screen, guide the two taps ----------
-if [ "$ALREADY" = 0 ]; then
-  step "8/10 Pair: ONE tap on Samsung, script auto-approves via ADB"
-  adb -s "$VERDE_LAN:5555" shell am start -a android.intent.action.VIEW -d "http://127.0.0.1:$PORT/approve" >/dev/null 2>&1 || true
-  ok "approve screen opened on verde (backup path - script auto-approve is primary now)"
-  command -v termux-open-url >/dev/null 2>&1 && termux-open-url "verdeportal://pair" >/dev/null 2>&1 || true
-  echo "  1) Open Verde Portal on THIS Samsung (if it did not open itself)."
-  echo "  2) Tap the big PAIR - APPROVE ON VERDE button. (Ignore the token field - no token needed.)"
-  echo "  3) This script detects the pending request and AUTO-APPROVES it (Samsung + ADB proof)."
-  echo "     Verde APPROVE tap also works - whichever happens first. Request window: 5 minutes."
-  if [ "$WAIT_PAIR" = 1 ]; then
-    echo "  Waiting for PAIR tap + auto-approve (up to 5 minutes, Ctrl-C to stop waiting)..."
-    APPROVED=0
-    for i in $(seq 1 60); do
-      PEND=$(curl -s -m 4 -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_LAN:$PORT/pair/pending" 2>/dev/null)
-      case "$PEND" in
-        *'"pending": true'*|*'"pending":true'*)
-          echo "  Pending request detected: $(printf %s "$PEND" | head -c 160)"
-          AOUT=$(curl -s -m 4 -X POST -H "X-Node-Token: $NODE_TOKEN" -H 'Content-Type: application/json' -d '{}' "http://$VERDE_LAN:$PORT/pair/approve-adb" 2>/dev/null)
-          case "$AOUT" in
-            *'"approved"'*) ok "AUTO-APPROVED via Samsung ADB fallback: $AOUT"; APPROVED=1; break;;
-            *) warn "auto-approve response: $AOUT (verde APPROVE tap still works)";;
-          esac;;
-      esac
-      PC=$(paired_count); PC=${PC:-0}
-      [ "$PC" -ge 1 ] 2>/dev/null && { APPROVED=1; break; }
+# ---------- 8. App LIVE: open app, auto-approve any re-pair, verify FRESH handshake ----------
+step "8/10 Verde Portal LIVE (fresh handshake, ADB auto-approve, no verde screen)"
+START_TS=$(date +%s)
+command -v termux-open-url >/dev/null && termux-open-url "verdeportal://connect" >/dev/null 2>&1 || true
+echo "  Verde Portal opened on this Samsung. It auto-logins, or self-heals by re-pairing;"
+echo "  this script auto-approves via ADB. NO verde browser screen. Watch for LIVE."
+fresh_hs() { local ts; ts=$(last_hs_ts); ts=${ts:-0}; [ "$ts" -ge "$START_TS" ] 2>/dev/null; }
+auto_approve_pending() {
+  PEND=$(curl -s -m 4 -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_LAN:$PORT/pair/pending" 2>/dev/null)
+  case "$PEND" in
+    *'"pending": true'*|*'"pending":true'*)
+      echo "  Pending re-pair detected: $(printf %s "$PEND" | head -c 160)"
+      AOUT=$(curl -s -m 4 -X POST -H "X-Node-Token: $NODE_TOKEN" -H 'Content-Type: application/json' -d '{}' "http://$VERDE_LAN:$PORT/pair/approve-adb" 2>/dev/null)
+      case "$AOUT" in
+        *'"approved"'*) ok "AUTO-APPROVED via Samsung ADB: $AOUT";;
+        *) warn "auto-approve response: $AOUT";;
+      esac;;
+  esac
+}
+LIVE_OK=0
+if [ "$WAIT_PAIR" = 1 ]; then
+  for i in $(seq 1 36); do
+    auto_approve_pending
+    if fresh_hs; then LIVE_OK=1; break; fi
+    [ "$i" = 6 ] && echo "  Still waiting: if app shows PAIR button, tap it once - auto-approve + LIVE follow."
+    sleep 5
+  done
+  if [ "$LIVE_OK" = 0 ]; then
+    warn "no fresh handshake yet - token deep-link fallback (local only, never printed)..."
+    command -v termux-open-url >/dev/null && termux-open-url "verdeportal://pair?token=$NODE_TOKEN" >/dev/null 2>&1 || true
+    for i in $(seq 1 18); do
+      auto_approve_pending
+      if fresh_hs; then LIVE_OK=1; break; fi
       sleep 5
     done
-    # app needs a moment to handshake after approval
-    for i in $(seq 1 12); do
-      PC=$(paired_count); PC=${PC:-0}
-      [ "$PC" -ge 1 ] 2>/dev/null && break
-      sleep 5
-    done
-    [ "${PC:-0}" -ge 1 ] 2>/dev/null || die "pairing did not complete. Tap Pair in the app (5-min window), then either tap APPROVE on verde or rerun this script to auto-approve. Verde-local fallback: bash ~/oldphone-node/approve-now.sh"
-    ok "PAIRED - app auto-completes RSA handshake + login"
-  else
-    pause "Do the Pair tap now (verde APPROVE tap, or rerun without --skip-pair-wait for ADB auto-approve)."
   fi
+  [ "$LIVE_OK" = 1 ] || die "APP NOT LIVE: no fresh handshake after auto-approve + token fallback. Screenshot the app phase/detail line (it now names the exact denial) and rerun. Registry: $(last_hs | head -c 300)"
+  ok "APP LIVE PROVEN: fresh handshake $(last_hs | head -c 220)"
 else
-  step "8/10 Pair (skipped - already paired)"
+  pause "Open Verde Portal, tap PAIR if shown, confirm phase LIVE, then return here."
 fi
+
+# ---------- 8b. VerdeCam camera app on verde (install, grant, launch, verify) ----------
+step "8b/10 VerdeCam camera app on verde"
+CAMAPK=$(find "$DL/verde-apk" -name 'verdecam-release.apk' 2>/dev/null | head -1)
+CAMVER=$(adb -s "$VERDE_LAN:5555" shell dumpsys package com.crookiepoo.verdecam 2>/dev/null | grep -m1 versionName | tr -d '\r' | sed 's/.*versionName=//')
+if [ -n "$CAMAPK" ]; then
+  adb -s "$VERDE_LAN:5555" install -r "$CAMAPK" >/dev/null 2>&1 || die "VerdeCam install on verde failed ($CAMAPK)"
+  ok "VerdeCam v$ZIPVER installed on verde (updates in place)"
+elif [ -n "$CAMVER" ]; then
+  warn "no VerdeCam APK in $DL/verde-apk - keeping installed VerdeCam $CAMVER (rerun without --no-ship to update)"
+else
+  die "VerdeCam not on verde and no verdecam-release.apk built - rerun without --no-ship (4-part ship builds both APKs)"
+fi
+adb -s "$VERDE_LAN:5555" shell pm grant com.crookiepoo.verdecam android.permission.CAMERA >/dev/null 2>&1 || true
+adb -s "$VERDE_LAN:5555" shell dumpsys deviceidle whitelist +com.crookiepoo.verdecam >/dev/null 2>&1 || true
+adb -s "$VERDE_LAN:5555" shell monkey -p com.crookiepoo.verdecam -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
+CAM_OK=0
+for i in $(seq 1 12); do
+  CH=$(auth_get /camera/health)
+  case "$CH" in *'"ok": true'*|*'"ok":true'*) CAM_OK=1; break;; esac
+  [ "$i" = 6 ] && adb -s "$VERDE_LAN:5555" shell monkey -p com.crookiepoo.verdecam -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
+  sleep 5
+done
+[ "$CAM_OK" = 1 ] || die "VERDECAM NOT LIVE: /camera/health = '${CH:-empty}'. On verde open VerdeCam, allow Camera, keep it plugged in, rerun. Node watchdog also relaunches it every 20s check."
+ok "VerdeCam LIVE via node proxy: $CH"
+curl -s -m 8 -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_LAN:$PORT/camera/snapshot" -o "$HOME/.verdecam-test.jpg" 2>/dev/null
+MAGIC=$(head -c 2 "$HOME/.verdecam-test.jpg" 2>/dev/null | od -An -tx1 | tr -d ' \n'); rm -f "$HOME/.verdecam-test.jpg"
+[ "$MAGIC" = "ffd8" ] || die "VerdeCam snapshot through portal proxy is not JPEG (magic '$MAGIC')"
+ok "VerdeCam snapshot JPEG verified through Samsung-authenticated portal proxy (MJPEG at /camera/stream)"
 
 # ---------- 9. Verify handshake/status/security + intrusion denied ----------
 step "9/10 Verify status, security, intrusion denied"
@@ -501,8 +535,8 @@ AL=$(auth_get /security/allowlist)
 case "$AL" in *"$SAMSUNG_TAIL"*) ok "allowlist contains Samsung tailnet $SAMSUNG_TAIL";; *) die "ALLOWLIST FAILED: response did not show Samsung tailnet $SAMSUNG_TAIL: $(printf %s "$AL" | head -c 200)";; esac
 UC=$(code "http://$VERDE_TAIL:$PORT/security/events")
 [ "$UC" = 401 ] && ok "unauthenticated security access denied (401)" || die "unauthenticated /security/events = $UC, expected 401"
-UC2=$(code "http://$VERDE_TAIL:$PORT/snapshot")
-[ "$UC2" = 401 ] && ok "unauthenticated camera denied (401)" || warn "unauthenticated /snapshot = $UC2 (expected 401)"
+UC2=$(code "http://$VERDE_TAIL:$PORT/camera/snapshot")
+[ "$UC2" = 401 ] && ok "unauthenticated VerdeCam denied (401, localhost app + Samsung proxy only)" || die "unauthenticated /camera/snapshot = $UC2, expected 401 - camera exposure failure"
 # Real unknown-device test: TV (not Samsung) tries approve page -> must be 403 + intrusion event.
 if adb connect "$TV_IP:5555" >/dev/null 2>&1 && adb -s "$TV_IP:5555" shell echo TV_OK 2>/dev/null | grep -q TV_OK; then
   TVOUT=$(adb -s "$TV_IP:5555" shell "curl -s -m 4 -o /dev/null -w %{http_code} http://$VERDE_LAN:$PORT/approve 2>/dev/null || wget -qO- http://$VERDE_LAN:$PORT/approve 2>/dev/null | head -c 60" 2>/dev/null | tr -d '\r')
@@ -525,6 +559,7 @@ clear_clip
 echo "  Verde Portal v$ZIPVER installed | node health LAN+tailnet OK | approve 200 from Samsung"
 echo "  Samsung allowlisted: LAN $SAMSUNG_LAN + tailnet $SAMSUNG_TAIL (paired RSA key = strong identity)"
 echo "  Token rotated, never printed, clipboard cleared. Paired auto-login from now on."
-echo "  Portal: http://$VERDE_TAIL:$PORT/login (Tailscale on) | Approve: http://$VERDE_TAIL:$PORT/approve"
+echo "  Portal LIVE + VerdeCam LIVE. Outside home: Tailscale on, open Verde Portal - auto-login + camera."
+echo "  Self-healing: app re-pairs on denial, master auto-approves, node watchdog relaunches VerdeCam, guard alerts intrusions."
 echo "  Intrusion alerts: Portal guard notifications + Intrusion Center. Keep TV/verde debugging OFF except while you control them."
 printf '\033[1;32mVERDE COMPLETE\033[0m\n'

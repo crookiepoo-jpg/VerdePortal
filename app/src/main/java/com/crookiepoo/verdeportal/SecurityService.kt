@@ -52,8 +52,7 @@ class AlertService : Service() {
                             if (ch.code != 200) continue
                             val cj = JSONObject(ch.body); val nonce = cj.getString("nonce"); val sid = cj.getString("server_id")
                             val pub = store.rsaPublic()
-                            val mod = Base64.encodeToString(pub.modulus.toByteArray(), Base64.NO_WRAP)
-                            val exp = Base64.encodeToString(pub.publicExponent.toByteArray(), Base64.NO_WRAP)
+                            val mod = canonB64(pub.modulus); val exp = canonB64(pub.publicExponent)
                             val body = JSONObject().put("device_id", store.deviceId).put("name", "Galaxy A42 Verde Portal")
                                 .put("pubkey_mod", mod).put("pubkey_exp", exp).put("nonce", nonce)
                                 .put("signature", store.sign("$nonce.${store.deviceId}.$sid"))

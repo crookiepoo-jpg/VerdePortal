@@ -1,6 +1,6 @@
 # Verde Portal
 
-High-end portal app for the verde old-phone node (camera + Wi-Fi signals + server).
+High-end portal app for the verde old-phone node (VerdeCam camera app + Wi-Fi signals + server).
 Auto-discovers verde tailnet-first (`100.86.112.88:8788`), LAN fallback (`192.168.4.26:8788`),
 mutual handshake auto-login both ends. No Cloudflare, no port-forward, no placeholders.
 
@@ -76,5 +76,13 @@ Open Verde Portal on the Samsung: it auto-discovers verde (tailnet first) and au
 3. App auto-completes RSA handshake + login. Pending state survives node restarts.
 Only the Samsung (allowlisted LAN/tailnet + paired RSA key) can request/approve; unknown attempts are denied + intrusion-alerted.
 
-## Camera (v1.4.0, integrated)
-Same Verde Portal app both phones. Verde auto-detects camera mode (or install script forces it): tap START CAMERA once, then Samsung Portal shows live snapshot; stream http://100.86.112.88:8789/stream.mjpg Samsung-only + token. Watchdog auto-restarts stale camera; viewer auto-reconnects LAN/tailnet. Household: tell everyone camera is in use. No microphone.
+## v1.4 VerdeCam + LIVE self-heal
+One command after downloading zip + verde-complete.sh to ~/downloads:
+```bash
+bash ~/ship.sh && bash ~/downloads/verde-complete.sh --no-rotate
+```
+4-part ship builds Verde Portal + VerdeCam APKs. Master installs VerdeCam on verde
+(ADB, camera grant, battery whitelist), opens portal, auto-approves any re-pair,
+and requires a FRESH handshake + VerdeCam health/JPEG before declaring complete.
+VerdeCam binds localhost only; portal proxies camera after Samsung auth.
+No verde browser approve screen anywhere in the flow.

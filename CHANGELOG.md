@@ -1,4 +1,11 @@
 # Changelog
+## v1.4.0 — VerdeCam camera app + LIVE auto-login self-heal (camera NOT deleted)
+- NEW VerdeCam app (verdecam module, com.crookiepoo.verdecam) installed on verde by master script via ADB: Camera2 JPEG capture, foreground camera service START_STICKY, boot receiver, stale-frame/error/disconnect reopen, HTTP restart loop. Binds 127.0.0.1:8081 ONLY; node proxies /camera/health|snapshot|stream after Samsung session+allowlist auth. Camera never directly LAN/tailnet reachable.
+- Node watchdog checks VerdeCam every 20s, relaunches it if down/stale (rate-limited, logged). Portal shows VERDECAM LIVE snapshot via proxy; MJPEG at /camera/stream; termux snapshot is fallback only.
+- AUTO-LOGIN FIX: master no longer counts stale paired-registry records as "already paired" (root cause of STANDBY/no-login: registry had 2 devices, current app identity denied handshake_denied). Master opens app and requires a FRESH handshake (/handshake/last) after script start, auto-approves re-pair via ADB, token deep-link fallback local-only never printed, fails loud naming app phase otherwise.
+- App self-heals: handshake denial codes (unknown_device/key_mismatch/bad_signature/revoked/challenge_expired/fingerprint mismatch) clear stale paired flag and auto re-pair; revoked/dead key gets fresh device id + RSA key. Device id commit-persisted. Canonical modulus/exponent encoding both ends (sign-byte mismatch class eliminated). Errors name exception+code, never "null".
+- Verde browser/Google approve screen dependence REMOVED: server no longer auto-opens it, master/install never open it. ADB auto-approve primary, CLI flag fallback, page remains emergency-only.
+- 4-part ship builds BOTH APKs (portal + VerdeCam, same stable keystore, updates in place); master installs portal on Samsung + VerdeCam on verde, grants camera, battery-whitelists, verifies camera health + JPEG snapshot through authenticated proxy + unauth 401.
 ## 1.0
 - Verde Portal Compose app: tailnet-first auto-discovery, live camera, VPN/network/battery/Wi-Fi/motion/uptime cards, events/login audit, Tailscale deep link, reconnect, copy portal URL, revoke.
 - Mutual handshake: RSA Keystore device key, verde server fingerprint pinning, paired-device registry, nonce challenge-response, session issue, revocation.
@@ -44,10 +51,3 @@
 - Master verde-complete.sh auto-fixes Tailscale: detects Samsung tailnet IP (opens Tailscale app if detection fails), verifies tailnet health + authenticated /status with retries (15s, was one 5s shot), on empty/403 auto re-seeds allowlist via ADB helper + focus-verified restart (no semicolon typing) + re-verifies, then opens Tailscale on Samsung+verde with Always-on guidance and retries. Still failing = fail loud named TAILSCALE STATUS FAILED with HTTP code/body.
 - /status battery cached 60s / 3s timeout (termux-battery-status could block 10s > curl timeout = empty tailnet status).
 - Samsung-only + intrusion preserved: unknown approve/version 403 + intrusion event, unauth security/camera 401.
-
-## v1.4.0
-- Camera integrated into Verde Portal (not separate app): same APK auto-detects verde (Hotpepper/IP) = CAMERA mode, Samsung = viewer.
-- CameraX preview + analysis JPEG, foreground service, MJPEG/snapshot server :8789 Samsung-only allowlist + token, motion frame-diff, intrusion alerts, big START/STOP, switch camera, quality/fps, no mic.
-- Self-healing: camera watchdog frame-stale auto-rebind, server bind retry, viewer auto-reconnect + LAN/tailnet endpoint switch, visible camera status.
-- Node /snapshot proxies camera app :8789 primary, termux-camera fallback.
-- install-portal.sh ADB-installs same APK on verde, grants camera, sets token (never printed), verifies stream health/snapshot.
