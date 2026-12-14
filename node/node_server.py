@@ -10,7 +10,7 @@ BASE = os.path.join(HOME, "oldphone-node")
 EVENTS = os.path.join(BASE, "events.log")
 SNAP = os.path.join(BASE, "snapshot.jpg")
 PORT = int(os.environ.get("NODE_PORT", "8788"))
-SERVER_VERSION = "1.6.0"  # master script verifies this after restart; old server = fail loud
+SERVER_VERSION = "1.6.1"  # master script verifies this after restart; old server = fail loud
 TOKEN = os.environ.get("NODE_TOKEN", "")
 ALERT_URL = os.environ.get("ALERT_URL", "http://192.168.4.28:8787/tv-event")  # main Samsung receiver
 MOCK = os.environ.get("NODE_MOCK", "") == "1"
@@ -463,23 +463,67 @@ def wifi_scan():
         return []
 
 _battery_cache={"ts":0,"val":{}}
+def _sysfs_battery():
+    import glob
+    val={}
+    for d in glob.glob("/sys/class/power_supply/*"):
+        try:
+            typ=open(d+"/type").read().strip().lower()
+            online=open(d+"/online").read().strip()=="1" if os.path.exists(d+"/online") else False
+            if typ=="battery":
+                if os.path.exists(d+"/capacity"): val["percentage"]=int(open(d+"/capacity").read().strip())
+                if os.path.exists(d+"/status"): val["status"]=open(d+"/status").read().strip().upper().replace(" ","_")
+                if os.path.exists(d+"/temp"): val["temperature"]=int(open(d+"/temp").read().strip())/10.0
+                if os.path.exists(d+"/health"): val["health"]=open(d+"/health").read().strip().upper()
+            elif online and typ in ("usb","usb_dcp","usb_cdp","usb_aca"): val["plugged"]="PLUGGED_USB"
+            elif online and typ in ("mains","ac"): val["plugged"]="PLUGGED_AC"
+            elif online and typ=="wireless": val["plugged"]="PLUGGED_WIRELESS"
+        except Exception: pass
+    return val
+def _dumpsys_battery():
+    for cmd in (["/system/bin/dumpsys","battery"],["dumpsys","battery"]):
+        rc,out,_=run(cmd,timeout=4)
+        if rc==0 and "level:" in out:
+            val={}
+            m=re.search(r"level:\s*(\d+)",out);  val["percentage"]=int(m.group(1)) if m else None
+            if re.search(r"USB powered:\s*true",out): val["plugged"]="PLUGGED_USB"
+            elif re.search(r"AC powered:\s*true",out): val["plugged"]="PLUGGED_AC"
+            elif re.search(r"Wireless powered:\s*true",out): val["plugged"]="PLUGGED_WIRELESS"
+            else: val["plugged"]="UNPLUGGED"
+            m=re.search(r"status:\s*(\d+)",out); code=int(m.group(1)) if m else 0
+            val["status"]={2:"CHARGING",3:"DISCHARGING",4:"NOT_CHARGING",5:"FULL"}.get(code,"UNKNOWN")
+            m=re.search(r"temperature:\s*(\d+)",out); val["temperature"]=int(m.group(1))/10.0 if m else None
+            m=re.search(r"health:\s*(\d+)",out); val["health"]={2:"GOOD",3:"OVERHEAT",4:"DEAD",5:"OVER_VOLTAGE",6:"UNSPECIFIED_FAILURE",7:"COLD"}.get(int(m.group(1)) if m else 0,"UNKNOWN")
+            return val
+    return {}
 def battery():
     if MOCK:
-        pct=int(os.environ.get("NODE_MOCK_BATT","87")); plugged=os.environ.get("NODE_MOCK_PLUGGED","PLUGGED_USB")
-        return normalize_battery({"percentage":pct,"status":"CHARGING" if plugged!="UNPLUGGED" else "DISCHARGING","plugged":plugged,"temperature":31.0,"health":"GOOD"})
-    if time.time()-_battery_cache["ts"]<30: return _battery_cache["val"]
-    rc, out, _ = run(["termux-battery-status"], timeout=3)
+        pct=int(os.environ.get("NODE_MOCK_BATT","93")); plugged=os.environ.get("NODE_MOCK_PLUGGED","PLUGGED_USB")
+        return normalize_battery({"percentage":pct,"status":os.environ.get("NODE_MOCK_STATUS","CHARGING"),"plugged":plugged,"temperature":34.2,"health":"GOOD"})
+    if time.time()-_battery_cache["ts"]<10 and _battery_cache["val"].get("percentage") is not None: return _battery_cache["val"]
+    val={}
+    rc, out, _ = run(["termux-battery-status"], timeout=5)
     try: val=json.loads(out) if rc == 0 else {}
     except ValueError: val={}
+    if not isinstance(val,dict) or val.get("percentage") is None:
+        fb=_dumpsys_battery() or _sysfs_battery()
+        merged=dict(fb); merged.update({k:v for k,v in (val or {}).items() if v not in (None,"")}); val=merged
     val=normalize_battery(val)
     _battery_cache.update(ts=time.time(),val=val); return val
 def normalize_battery(val):
     val=dict(val or {})
-    plugged=str(val.get("plugged") or "").upper()
-    status=str(val.get("status") or "").upper()
+    plugged=str(val.get("plugged") or "").upper().replace(" ","_")
+    status=str(val.get("status") or "").upper().replace(" ","_")
+    aliases={"USB":"PLUGGED_USB","AC":"PLUGGED_AC","WIRELESS":"PLUGGED_WIRELESS","PLUGGED":"PLUGGED_USB"}
+    plugged=aliases.get(plugged,plugged)
     source={"PLUGGED_USB":"usb","PLUGGED_AC":"ac","PLUGGED_WIRELESS":"wireless"}.get(plugged,"none" if plugged in ("UNPLUGGED","") else plugged.lower())
+    pct=val.get("percentage")
+    try: pct=int(float(pct)) if pct is not None else None
+    except Exception: pct=None
+    val["percentage"]=pct; val["status"]=status or "UNKNOWN"
     val["plugged"]=plugged or "UNPLUGGED"; val["power_source"]=source
-    val["charging"]=status=="CHARGING" or (source!="none" and status!="DISCHARGING")
+    # USB/AC powered = charging for portal purposes even at 93-100% status FULL/NOT_CHARGING
+    val["charging"]=source!="none" or status in ("CHARGING","FULL")
     val["usb_powered"]=source=="usb"; val["ac_powered"]=source=="ac"
     return val
 # --- v1.6 TV-USB charging + LAN integration (BeyondTV5 <-> verde <-> Samsung) ---
