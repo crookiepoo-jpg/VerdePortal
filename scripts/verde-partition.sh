@@ -219,7 +219,7 @@ fi
 step "5/5 Server partition layout + verify (camera/node preserved)"
 DISABLE="$DISABLE" USERS="$USERS" MAXU="${MAXU:-}" PREV_HOME="$PREV_HOME" python3 - <<'PY'
 import json,os,pathlib
-meta={"version":"1.8.2",
+meta={"version":"1.8.3",
  "standard_side":{"sync_off":True,"dnd":True,"heads_up_off":True,
    "disabled_apps":os.environ.get("DISABLE","").split(),
    "previous_home":os.environ.get("PREV_HOME","")},
@@ -237,7 +237,7 @@ sleep 2
 echo "node health: $(curl -s -m 5 "http://$VERDE_LAN:8788/health")"
 P=$(partition_curl || true)
 case "$P" in *'"enabled": true'*|*'"enabled":true'*) ok "partition LIVE: $P";;
-  *) warn "partition endpoint: ${P:-empty} — if node is pre-v1.8.2, run push-all then rerun this script";;
+  *) warn "partition endpoint: ${P:-empty} — if node is pre-v1.8.3, run push-all then rerun this script";;
 esac
 echo
 echo "PARTITION APPLIED: server side isolated, standard side quiet."

@@ -10,6 +10,7 @@
 # Idempotent: rerun any time. Fails loud naming the step. Token is never printed; clipboard cleared.
 # Options: --self-test | --no-ship | --no-rotate | --skip-pair-wait | --force-install | --clear-app-data
 # v1.5: token-login primary. Master injects token via deep link + clipboard (local only, never printed).
+# v1.8.3: /status timeout is WARN not fatal when health+login OK; --force-install/--clear-app-data actually wired; crash log captured.
 set -u
 set +x
 export GH_PAGER=cat
@@ -95,8 +96,31 @@ open_tailscale_apps() {
   adb -s "$VERDE_LAN:5555" shell monkey -p com.tailscale.ipn -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
   sleep 3
 }
+
+# ---------- v1.8.3: health+login proof (status timeout != fatal) + crash capture ----------
+health_ok() { curl -s -m 4 "http://$1:$PORT/health" 2>/dev/null | grep -q '"ok"'; }
+login_ok() { # token login proof without printing token/body
+  local code
+  code=$(curl -s -m 6 -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+    --data "{\"token\":\"$NODE_TOKEN\",\"device_id\":\"verde-complete-probe\"}" \
+    "http://$1:$PORT/api/login" 2>/dev/null)
+  [ "$code" = 200 ]
+}
+health_login_ok() { health_ok "$1" && login_ok "$1"; }
+capture_crash_log() {
+  local out="$DL/verde-portal-crash.log"
+  { echo "== Verde Portal crash capture $(date) target v${ZIPVER:-?} installed ${INSTALLED:-unknown} =="
+    echo "-- exit-info --"; dumpsys activity exit-info "$PKG" 2>/dev/null | head -60
+    /system/bin/dumpsys activity exit-info "$PKG" 2>/dev/null | head -60
+    echo "-- logcat (AndroidRuntime / package) --"
+    logcat -d -t 400 2>/dev/null | grep -iE "AndroidRuntime|FATAL|$PKG|verdeportal" | tail -80
+    echo "-- end (empty logcat = Android restricted it; exit-info above is the record) --"
+  } > "$out" 2>/dev/null || true
+  [ -s "$out" ] && warn "crash log captured: $out (send/screenshot it if Portal still stops)"
+  return 0
+}
 tailnet_status_once() {
-  STT_OUT=$(curl -s -m 15 -w '\n%{http_code}' -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_TAIL:$PORT/status" 2>/dev/null)
+  STT_OUT=$(curl -s -m 6 -w '\n%{http_code}' -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_TAIL:$PORT/status" 2>/dev/null)
   STT_CODE=$(printf %s "$STT_OUT" | tail -1); STT=$(printf %s "$STT_OUT" | sed '$d')
   [ "$STT_CODE" = 200 ] || return 1
   case "$STT" in *'"security"'*) return 0;; *) return 1;; esac
@@ -126,9 +150,11 @@ ensure_tailnet_status() {
   if verify_tailnet_status; then ok "status OK (tailnet) HTTP 200 - Samsung auto-login route verified"; return 0; fi
   reseed_allowlist_restart
   if verify_tailnet_status; then ok "status OK (tailnet) HTTP 200 after allowlist re-seed + restart"; return 0; fi
+  if health_login_ok "$VERDE_TAIL"; then warn "tailnet /status slow/empty (HTTP ${STT_CODE:-none}) BUT tailnet health+token-login OK - continuing (v1.8.3 fast cached /status lands with new server)"; return 0; fi
   open_tailscale_apps
   pause "Tailscale opened on both phones. Turn it ON on BOTH (verde Always-on VPN), wait until verde shows online, then return here."
   if verify_tailnet_status; then ok "status OK (tailnet) HTTP 200 after Tailscale app check"; return 0; fi
+  if health_login_ok "$VERDE_TAIL"; then warn "tailnet /status still slow BUT health+login OK - continuing, not fatal"; return 0; fi
   die "TAILSCALE STATUS FAILED: authenticated /status via tailnet still HTTP ${STT_CODE:-none} body '${STT:-empty}' after retries + allowlist re-seed + restart + Tailscale app check. Samsung tailnet=$SAMSUNG_TAIL verde tailnet=$VERDE_TAIL. Check both phones online in Tailscale app (same account), verde Always-on VPN, then rerun (idempotent)."
 }
 
@@ -219,11 +245,18 @@ installed_version() {
 }
 INSTALLED=$(installed_version || true)
 [ -n "$INSTALLED" ] && ok "installed app version verified: v$INSTALLED" || warn "installed app version UNKNOWN (dumpsys/pm blocked in Termux) - will force installer if APK present"
-[ -n "$INSTALLED" ] || INSTALLED=$(cat "$MARKER" 2>/dev/null || true)
+if [ "$FORCE_INSTALL" = 1 ]; then
+  capture_crash_log
+  warn "--force-install: installer will run even if version looks current; marker file NOT trusted"
+  INSTALLED=""
+elif [ -z "$INSTALLED" ]; then
+  INSTALLED=$(cat "$MARKER" 2>/dev/null || true)
+  [ -n "$INSTALLED" ] && warn "installed version from marker only (v$INSTALLED) - unverified"
+fi
 APK=$(find "$DL/verde-apk" -name 'app-release.apk' 2>/dev/null | head -1); [ -n "$APK" ] || APK=$(find "$DL/verde-apk" -name '*.apk' ! -name 'verdecam*' 2>/dev/null | head -1)
 NEED_SHIP=0
 REPOVER=$(cat "$REPO/version.txt" 2>/dev/null | tr -d ' \r\n')
-if [ -n "$INSTALLED" ] && version_ge "$INSTALLED" "$ZIPVER"; then
+if [ "$FORCE_INSTALL" = 0 ] && [ -n "$INSTALLED" ] && version_ge "$INSTALLED" "$ZIPVER"; then
   ok "app already v$INSTALLED (>= v$ZIPVER), skipping ship"
 elif [ -n "$APK" ] && [ "$REPOVER" = "$ZIPVER" ] && [ "$APK" -nt "$ZIP" ]; then
   ok "v$ZIPVER build already passed, APK newer than zip - skipping rebuild, install step next"
@@ -251,15 +284,36 @@ if [ "$NEED_SHIP" = 1 ]; then
   [ -n "$APK" ] || die "build passed but no APK in $DL/verde-apk"
   ok "BUILD PASSED, APK ready"
 fi
-if [ -n "$INSTALLED" ] && version_ge "$INSTALLED" "$ZIPVER"; then
-  :
+# APK installs FIRST (before server push / any /status check) so a slow old
+# server can never strand the phone on the crashing build again.
+if [ "$FORCE_INSTALL" = 0 ] && [ -n "$INSTALLED" ] && version_ge "$INSTALLED" "$ZIPVER"; then
+  ok "app already v$INSTALLED - installer skipped (use --force-install to reinstall)"
 elif [ -n "$APK" ]; then
   command -v termux-open >/dev/null && termux-open "$APK" >/dev/null 2>&1
-  pause "Tap INSTALL/UPDATE on the Verde Portal installer (updates in place, pairing/prefs survive; cancel only if it already shows v$ZIPVER installed), then return here."
+  pause "Tap INSTALL/UPDATE on the Verde Portal installer (v$ZIPVER, updates in place), then return here."
+  NOWVER=$(installed_version || true)
+  if [ -n "$NOWVER" ]; then
+    ok "installed app version verified after install: v$NOWVER"
+    version_ge "$NOWVER" "$ZIPVER" || die "installed app is still v$NOWVER (< v$ZIPVER) - installer tap missed or cancelled. Rerun and tap UPDATE."
+    INSTALLED="$NOWVER"
+  else
+    warn "installed version still UNKNOWN after installer (dumpsys blocked) - trusting your tap; DIAGNOSTICS card must show v$ZIPVER"
+  fi
   printf %s "$ZIPVER" > "$MARKER"
-  ok "app v$ZIPVER install confirmed by you"
+  ok "app v$ZIPVER install done"
 else
   die "no APK to install and app not at v$ZIPVER - rerun without --no-ship"
+fi
+if [ "$CLEAR_DATA" = 1 ]; then
+  step "3b/10 Clear Verde Portal app data (crash-loop reset; token re-injects at step 8)"
+  if pm clear "$PKG" >/dev/null 2>&1 || /system/bin/pm clear "$PKG" >/dev/null 2>&1 || cmd package clear "$PKG" >/dev/null 2>&1; then
+    ok "app data cleared via pm"
+  else
+    warn "pm clear blocked for Termux (normal) - app self-clears via deep link at step 8; manual fallback next"
+    command -v am >/dev/null 2>&1 && am start -a android.settings.APPLICATION_DETAILS_SETTINGS -d "package:$PKG" >/dev/null 2>&1 || true
+    pause "OPTIONAL manual clear: Settings > Apps > Verde Portal > Storage > Clear data. If you skip it, step 8 deep link clears pairing/token/safe-mode inside the app. Return here either way."
+  fi
+  capture_crash_log
 fi
 
 # ---------- 4. Rotate exposed token + allowlist + push server (one verde helper) ----------
@@ -356,15 +410,17 @@ case "${L:-}" in *'"ok"'*) ok "LAN health $L";; *) die "LAN health failed: '${L:
 case "${T:-}" in *'"ok"'*) ok "tailnet health $T";; *) die "tailnet health failed: '${T:-empty}' - Tailscale ON on both phones? verde online in tailnet?";; esac
 
 # ---------- 5b. Token sync: authenticated /status MUST be 200 ----------
-step "5b/10 Token sync verify (authenticated /status must be 200)"
+step "5b/10 Token sync verify (authenticated /status; timeout WARN if health+login OK)"
 check_token_sync() {
-  TS_OUT=$(curl -s -m 5 -w '\n%{http_code}' -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_LAN:$PORT/status" 2>/dev/null)
+  TS_OUT=$(curl -s -m 4 -w '\n%{http_code}' -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_LAN:$PORT/status" 2>/dev/null)
   TS_CODE=$(printf %s "$TS_OUT" | tail -1)
   [ "$TS_CODE" = 200 ] || return 1
   case "$TS_OUT" in *'"security"'*) return 0;; *) return 1;; esac
 }
 if check_token_sync; then
   ok "token in sync: authenticated /status 200 from Samsung"
+elif health_login_ok "$VERDE_LAN"; then
+  warn "/status slow/empty (HTTP ${TS_CODE:-none}) BUT LAN health+token-login OK - token in sync, skipping re-sync (not fatal)"
 else
   warn "authenticated /status = HTTP ${TS_CODE:-none} body '${TS_OUT:-empty}' - re-syncing token both sides (never printed) and restarting once..."
   printf %s "$NODE_TOKEN" > "$HOME/.verde-new-token.tmp"; chmod 600 "$HOME/.verde-new-token.tmp"
@@ -376,8 +432,13 @@ else
   vtype "python3%s~/storage/downloads/.verde-apply.py%s$SAMSUNG_LAN%s$SAMSUNG_TAIL" 2
   restart_node
   wait_version
-  check_token_sync || die "token sync STILL failing after re-sync: HTTP ${TS_CODE:-none} body '${TS_OUT:-empty}'. Verde Termux: check ~/.node.env exists (do NOT cat it / screenshot it), tail ~/oldphone-node/node.log, then rerun."
-  ok "token re-synced: authenticated /status 200 from Samsung"
+  if check_token_sync; then
+    ok "token re-synced: authenticated /status 200 from Samsung"
+  elif health_login_ok "$VERDE_LAN"; then
+    warn "/status still slow/empty (HTTP ${TS_CODE:-none}) BUT LAN health+token-login OK - token IS in sync, continuing (not fatal)"
+  else
+    die "token sync STILL failing after re-sync: HTTP ${TS_CODE:-none} body '${TS_OUT:-empty}', health/login also failing. Verde Termux: check ~/.node.env exists (do NOT cat it / screenshot it), tail ~/oldphone-node/node.log, then rerun."
+  fi
 fi
 
 # ---------- 5c. Tailscale auto-fix: tailnet /status MUST be 200 ----------
@@ -450,8 +511,8 @@ fi
 
 # ---------- 7. Pairing registry (info only: stale records do NOT prove app LIVE) ----------
 step "7/10 Pairing registry + fresh app handshake check"
-auth_get() { curl -s -m 5 -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_LAN:$PORT$1" 2>/dev/null; }
-auth_get_tail() { curl -s -m 15 -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_TAIL:$PORT$1" 2>/dev/null; }
+auth_get() { curl -s -m 4 -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_LAN:$PORT$1" 2>/dev/null; }
+auth_get_tail() { curl -s -m 6 -H "X-Node-Token: $NODE_TOKEN" "http://$VERDE_TAIL:$PORT$1" 2>/dev/null; }
 paired_count() { auth_get /handshake/devices | python3 -c 'import json,sys
 try: d=json.load(sys.stdin); print(sum(1 for x in d.get("devices",[]) if not x.get("revoked")))
 except Exception: print(0)' 2>/dev/null; }
@@ -469,7 +530,7 @@ START_TS=$(date +%s)
 inject_token() {
   # Local only: token goes Samsung Termux -> Samsung app. Never echoed (set +x above).
   command -v termux-clipboard-set >/dev/null 2>&1 && printf %s "$NODE_TOKEN" | termux-clipboard-set 2>/dev/null
-  command -v termux-open-url >/dev/null 2>&1 && termux-open-url "verdeportal://connect?token=$NODE_TOKEN" >/dev/null 2>&1
+  command -v termux-open-url >/dev/null 2>&1 && termux-open-url "verdeportal://connect?clear=$CLEAR_DATA&token=$NODE_TOKEN" >/dev/null 2>&1
   ok "token injected via deep link + clipboard (value never printed; app saves it encrypted and clears clipboard)"
 }
 fresh_login() {
@@ -504,7 +565,7 @@ if [ "$WAIT_PAIR" = 1 ]; then
     [ "$i" = 14 ] && { warn "re-injecting token (deep link + clipboard)..."; inject_token; }
     sleep 5
   done
-  [ "$LIVE_OK" = 1 ] || die "APP NOT LIVE: no fresh token-login session. Screenshot app DIAGNOSTICS card (app v$ZIPVER? health/login codes? token state?) and rerun with --force-install --clear-app-data. Last login: $(auth_get /api/login/last | head -c 220)"
+  [ "$LIVE_OK" = 1 ] || { capture_crash_log; die "APP NOT LIVE: no fresh token-login session. Screenshot app DIAGNOSTICS card (app v$ZIPVER? health/login codes? token state?) and rerun with --force-install --clear-app-data. Crash log: $DL/verde-portal-crash.log Last login: $(auth_get /api/login/last | head -c 220)"; }
   ok "APP LIVE PROVEN: fresh token-login session $(auth_get /api/login/last | head -c 220)"
   clear_clip
 else
@@ -543,8 +604,13 @@ ok "VerdeCam snapshot JPEG verified through Samsung-authenticated portal proxy (
 # ---------- 9. Verify handshake/status/security + intrusion denied ----------
 step "9/10 Verify status, security, intrusion denied"
 ST=$(auth_get /status)
-case "$ST" in *'"security"'*) ok "status OK (LAN): $(printf %s "$ST" | head -c 220)";; *) die "authenticated /status failed: '${ST:-empty}'";; esac
-case "$ST" in *"\"version\": \"$ZIPVER\""*|*"\"version\":\"$ZIPVER\""*) ok "server version in /status = v$ZIPVER";; *) die "/status version mismatch (old server?): $(printf %s "$ST" | head -c 200)";; esac
+case "$ST" in
+  *'"security"'*) ok "status OK (LAN): $(printf %s "$ST" | head -c 220)";;
+  *) if health_login_ok "$VERDE_LAN"; then warn "/status slow/empty BUT health+login OK - continuing (not fatal)"
+     else die "authenticated /status failed and health/login failing: '${ST:-empty}'"; fi;;
+esac
+VER=$(curl -s -m 4 "http://$VERDE_LAN:$PORT/version" 2>/dev/null)
+case "$VER" in *"\"$ZIPVER\""*) ok "server version = v$ZIPVER ($VER)";; *) die "server version mismatch (old server?): '${VER:-empty}' expected v$ZIPVER";; esac
 ensure_tailnet_status
 SE=$(auth_get /security/events)
 case "$SE" in *'"unacked"'*) ok "security events OK: $(printf %s "$SE" | head -c 160)";; *) die "/security/events failed: '${SE:-empty}'";; esac

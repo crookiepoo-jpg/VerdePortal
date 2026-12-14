@@ -8,7 +8,7 @@ from urllib.parse import urlparse, parse_qs, quote
 HOME = os.path.expanduser("~")
 BASE = os.path.join(HOME, "oldphone-node")
 EVENTS = os.path.join(BASE, "events.log")
-# v1.8.2 server compute + logical partition (no root / no disk repartition)
+# v1.8.3 fast cached /status + crash-proof Portal (compute + partition from v1.8.3)
 PARTITION_FILE=os.path.join(BASE,"partition.json")
 PARTITION_SERVER=os.path.join(BASE,"server")
 PARTITION_DIRS=("state","logs","snapshots","events","backups","tmp")
@@ -16,7 +16,7 @@ PARTITION_QUOTA_MB=int(os.environ.get("VERDE_PARTITION_QUOTA_MB","512"))
 PARTITION_LOG_MAX=int(os.environ.get("VERDE_PARTITION_LOG_MAX_BYTES",str(5*1024*1024)))
 SNAP = os.path.join(BASE, "snapshot.jpg")
 PORT = int(os.environ.get("NODE_PORT", "8788"))
-SERVER_VERSION = "1.8.2"  # master script verifies this after restart; old server = fail loud
+SERVER_VERSION = "1.8.3"  # master script verifies this after restart; old server = fail loud
 TOKEN = os.environ.get("NODE_TOKEN", "")
 ALERT_URL = os.environ.get("ALERT_URL", "http://192.168.4.28:8787/tv-event")  # main Samsung receiver
 MOCK = os.environ.get("NODE_MOCK", "") == "1"
@@ -681,7 +681,7 @@ def _sysfs_battery():
     return val
 def _dumpsys_battery():
     for cmd in (["/system/bin/dumpsys","battery"],["dumpsys","battery"]):
-        rc,out,_=run(cmd,timeout=4)
+        rc,out,_=run(cmd,timeout=0.8)
         if rc==0 and "level:" in out:
             val={}
             m=re.search(r"level:\s*(\d+)",out);  val["percentage"]=int(m.group(1)) if m else None
@@ -696,12 +696,14 @@ def _dumpsys_battery():
             return val
     return {}
 def battery():
+    _delay=float(os.environ.get("NODE_MOCK_BATTERY_DELAY","0") or 0)
+    if _delay: time.sleep(_delay)  # test hook: proves /status never waits on battery
     if MOCK:
         pct=int(os.environ.get("NODE_MOCK_BATT","93")); plugged=os.environ.get("NODE_MOCK_PLUGGED","PLUGGED_USB")
         return normalize_battery({"percentage":pct,"status":os.environ.get("NODE_MOCK_STATUS","CHARGING"),"plugged":plugged,"temperature":34.2,"health":"GOOD"})
-    if time.time()-_battery_cache["ts"]<10 and _battery_cache["val"].get("percentage") is not None: return _battery_cache["val"]
+    if time.time()-_battery_cache["ts"]<30 and _battery_cache["val"].get("percentage") is not None: return _battery_cache["val"]
     val={}
-    rc, out, _ = run(["termux-battery-status"], timeout=5)
+    rc, out, _ = run(["termux-battery-status"], timeout=0.8)
     try: val=json.loads(out) if rc == 0 else {}
     except ValueError: val={}
     if not isinstance(val,dict) or val.get("percentage") is None:
@@ -735,7 +737,7 @@ def tv_state():
         on=os.environ.get("NODE_MOCK_TV_ON","1")=="1"
         v={"ip":TV_IP,"online":on,"cast_open":on,"adb_open":os.environ.get("NODE_MOCK_TV_ADB","")=="1","agent":"TV Agent (outbound to Samsung receiver)"}
     else:
-        cast=tcp_open(TV_IP,8008,timeout=1) or tcp_open(TV_IP,6466,timeout=1)
+        cast=tcp_open(TV_IP,8008,timeout=0.4) or tcp_open(TV_IP,6466,timeout=0.4)
         adb=bool(sec_state.get("tv_adb"))
         v={"ip":TV_IP,"online":bool(cast or adb),"cast_open":bool(cast),"adb_open":adb,"agent":"TV Agent (outbound to Samsung receiver)"}
     _tv_cache.update(ts=time.time(),val=v); return v
@@ -824,6 +826,82 @@ def partition_state():
       "applied_at":meta.get("applied_at"),"version":SERVER_VERSION,
       "note":"Server isolated by sandbox/storage/credentials/ports; standard phone quiet. True disk repartition deliberately not done (wipe/brick risk)."}
 
+
+# --- v1.8.3 fast /status: background-refreshed snapshot, handler NEVER blocks ---
+# Root cause of step-5b HTTP 000: /status synchronously ran battery (termux API
+# up to 5s + dumpsys 4s), TV tcp probes, partition dir-walk and lan_state (which
+# re-ran battery+TV) on the request thread; curl -m 5 timed out -> HTTP 000 and
+# verde-complete died before installing the new APK. Now a daemon thread rebuilds
+# the snapshot every 2s (slow sub-calls only stall that thread); /status, /lan,
+# /power, /tv, /partition serve the last snapshot instantly with age/stale flags.
+_status_lock=threading.Lock()
+_status_cache={"ts":0,"val":None}
+def _minimal_status():
+    return {"ok":True,"version":SERVER_VERSION,"port":PORT,"ip":"192.168.4.26",
+      "uptime_s":int(time.time()-state["started"]),"last_snap_age_s":None,
+      "motion_events":state["motion_events"],"wifi_count":len(state["wifi"]),
+      "bssids_seen_total":len(state["wifi_seen"]),
+      "security":{"unacked":0,"lockdown":False,"tv_adb_open":bool(sec_state.get("tv_adb")),
+                  "verde_adb_tcp":bool(sec_state.get("verde_adb")),"allowlist_name":None},
+      "battery":{},"power":{},"lan":{},"partition":{},
+      "compute":{k:v for k,v in compute_public().items() if k not in ("grid","timeline")},
+      "camera":{"source":"VerdeCam","online":cam_state["online"],"frame_age_s":cam_state["frame_age_s"],
+                "frame_age_ms":cam_state.get("frame_age_ms"),"mode":cam_state.get("mode"),
+                "fps":cam_state.get("fps"),"throttled":cam_state.get("throttled"),
+                "temp_c":cam_state.get("temp_c"),"restarts":cam_state["restarts"],
+                "snapshot_url":"/camera/snapshot","stream_url":"/camera/stream","mode_url":"/camera/mode"}}
+def build_status():
+    """Slow path (background thread ONLY): battery/TV/partition/compute refresh."""
+    bat=battery(); tv=tv_state(); pw=power_state(bat,tv)
+    lan={"version":SERVER_VERSION,"ts":int(time.time()),
+      "verde":{"lan_ip":lan_ip(),"tailnet_ip":VERDE_TAILNET,"port":PORT,"battery":bat,"power":pw,
+               "portal_lan":"http://%s:%d/login"%(lan_ip(),PORT),
+               "portal_tailnet":"http://%s:%d/login"%(VERDE_TAILNET,PORT)},
+      "tv":dict(tv,**{"name":"BeyondTV5","usb_charging_verde":pw["tv_usb_likely"]}),
+      "samsung":{"lan_ip":SAMSUNG_LAN,"tailnet_ip":SAMSUNG_TAILNET,
+                 "receiver":"http://%s:8787"%SAMSUNG_LAN,
+                 "dashboard":"http://%s:8787/dashboard"%SAMSUNG_LAN},
+      "alerts":{"not_charging":not pw["charging"],"battery_low":pw["low"],
+                "battery_critical":pw["critical"],"tv_offline":not tv.get("online"),
+                "tv_adb_open":bool(tv.get("adb_open"))}}
+    sec=load_security(); evs=sec_events(100)
+    with lock:
+        st={"uptime_s":int(time.time()-state["started"]),
+            "last_snap_age_s":int(time.time()-state["last_snap"]) if state["last_snap"] else None,
+            "motion_events":state["motion_events"],"wifi_count":len(state["wifi"]),
+            "bssids_seen_total":len(state["wifi_seen"])}
+    st.update({"ok":True,"version":SERVER_VERSION,"ip":lan_ip(),"port":PORT,
+      "security":{"unacked":sum(1 for e in evs if not e.get("acked")),"lockdown":sec["lockdown"],
+                  "tv_adb_open":sec_state["tv_adb"],"verde_adb_tcp":sec_state["verde_adb"],
+                  "allowlist_name":sec["allowlist"].get("name")},
+      "battery":bat,"power":pw,"lan":lan,"partition":partition_state(),
+      "compute":{k:v for k,v in compute_public().items() if k not in ("grid","timeline")},
+      "camera":{"source":"VerdeCam","online":cam_state["online"],"frame_age_s":cam_state["frame_age_s"],
+                "frame_age_ms":cam_state.get("frame_age_ms"),"mode":cam_state.get("mode"),
+                "fps":cam_state.get("fps"),"throttled":cam_state.get("throttled"),
+                "temp_c":cam_state.get("temp_c"),"restarts":cam_state["restarts"],
+                "snapshot_url":"/camera/snapshot","stream_url":"/camera/stream","mode_url":"/camera/mode"}})
+    return st
+def status_snapshot():
+    """Instant: last background snapshot (or minimal), never a blocking call."""
+    with _status_lock:
+        ts,val=_status_cache["ts"],_status_cache["val"]
+    st=dict(val) if isinstance(val,dict) else _minimal_status()
+    age_ms=int((time.time()-ts)*1000) if ts else None
+    st["status_age_ms"]=age_ms
+    st["status_stale"]=bool(age_ms is None or age_ms>10000)
+    st["version"]=SERVER_VERSION
+    return st
+def status_refresh_loop():
+    while True:
+        try:
+            st=build_status()
+            with _status_lock: _status_cache.update(ts=time.time(),val=st)
+        except Exception as e:
+            try: log_event("status_refresh_error",str(e)[:160])
+            except Exception: pass
+        time.sleep(2)
+
 def ip_webcam_url():
     """True video option: IP Webcam app (com.pas.webcam) serves MJPEG on :8080."""
     if MOCK: return None
@@ -910,6 +988,7 @@ button{background:#12382a;font-weight:700}.err{color:#ff6b6b}</style></head><bod
 <button>Login</button></form></body></html>"""
 
 class Handler(BaseHTTPRequestHandler):
+    timeout=15  # dead/slow client cannot pin a handler thread
     def log_message(self, *a): pass
     def content_length(self, cap=16384):
         try: return max(0, min(int(self.headers.get("Content-Length", 0) or 0), cap))
@@ -1374,20 +1453,11 @@ class Handler(BaseHTTPRequestHandler):
                 paired=load_paired()
                 return self.send_body(200,json.dumps({"fingerprint":fingerprint(),"devices":[{"device_id":k,"name":v.get("name"),"paired_at":v.get("paired_at"),"revoked":bool(v.get("revoked"))} for k,v in paired.items()]}))
             if path in ("/lan","/power","/tv"):
-                return self.send_body(200, json.dumps(lan_state()))
+                return self.send_body(200, json.dumps(status_snapshot().get("lan") or {}))
             if path == "/partition":
-                return self.send_body(200, json.dumps(partition_state()))
+                return self.send_body(200, json.dumps(status_snapshot().get("partition") or {}))
             if path == "/status":
-                with lock:
-                    st = {"uptime_s": int(time.time() - state["started"]),
-                          "last_snap_age_s": int(time.time() - state["last_snap"]) if state["last_snap"] else None,
-                          "motion_events": state["motion_events"],
-                          "wifi_count": len(state["wifi"]),
-                          "bssids_seen_total": len(state["wifi_seen"])}
-                evs=sec_events(100)
-                st.update({"version":SERVER_VERSION,"security":{"unacked":sum(1 for e in evs if not e.get("acked")),"lockdown":load_security()["lockdown"],"tv_adb_open":sec_state["tv_adb"],"verde_adb_tcp":sec_state["verde_adb"],"allowlist_name":load_security()["allowlist"].get("name")},"ip": lan_ip(), "port": PORT, "battery": battery(),
-                           "power": power_state(), "lan": lan_state(), "partition": partition_state(), "compute":{k:v for k,v in compute_public().items() if k not in ("grid","timeline")},"camera": {"source":"VerdeCam","online":cam_state["online"],"frame_age_s":cam_state["frame_age_s"],"frame_age_ms":cam_state.get("frame_age_ms"),"mode":cam_state.get("mode"),"fps":cam_state.get("fps"),"throttled":cam_state.get("throttled"),"temp_c":cam_state.get("temp_c"),"restarts":cam_state["restarts"],"snapshot_url":"/camera/snapshot","stream_url":"/camera/stream","mode_url":"/camera/mode"}})
-                return self.send_body(200, json.dumps(st))
+                return self.send_body(200, json.dumps(status_snapshot()))
             return self.send_body(404, json.dumps({"error": "not found"}))
         except Exception as e:
             return self.send_body(500, json.dumps({"error": str(e)}))
@@ -1404,9 +1474,10 @@ def main():
     threading.Thread(target=cam_watchdog_loop, daemon=True).start()
     threading.Thread(target=power_loop, daemon=True).start()
     threading.Thread(target=compute_loop, daemon=True).start()
+    threading.Thread(target=status_refresh_loop, daemon=True).start()
     log_event("start", "port %d ip %s" % (PORT, lan_ip()))
     print("oldphone-node http://%s:%d/  (token required)" % (lan_ip(), PORT))
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    srv=ThreadingHTTPServer(("0.0.0.0", PORT), Handler); srv.daemon_threads=True; srv.request_queue_size=64; srv.serve_forever()
     return 0
 
 if __name__ == "__main__":

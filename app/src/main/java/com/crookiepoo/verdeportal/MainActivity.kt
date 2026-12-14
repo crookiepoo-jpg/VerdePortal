@@ -100,6 +100,20 @@ class Store(ctx: Context) {
     } catch (e: Exception) { null }
     fun hasToken(): Boolean = p.getString("tok_ct", null) != null
     fun clearPairing() { p.edit().remove("tok_iv").remove("tok_ct").remove("fingerprint").putBoolean("paired", false).commit() }
+    // v1.8.3 crash guard: repeated crashes / stream failures -> snapshot-only safe mode
+    var safeMode: Boolean get() = p.getBoolean("safe_mode", false); set(v) = p.edit().putBoolean("safe_mode", v).commit()
+    val crashCount: Int get() = p.getInt("crash_count", 0)
+    fun noteCrash() {
+        val now = System.currentTimeMillis(); val last = p.getLong("last_crash", 0)
+        val n = if (now - last < 10 * 60_000) crashCount + 1 else 1
+        p.edit().putInt("crash_count", n).putLong("last_crash", now)
+            .putBoolean("safe_mode", n >= 2 || safeMode).commit()
+    }
+    fun clearAll() { // verdeportal://connect?clear=1&token=... self-clear (pm clear is blocked for Termux)
+        p.edit().clear().commit(); cachedId = null
+        try { KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry("verde_device") } catch (e: Throwable) {}
+        try { KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry("verde_token") } catch (e: Throwable) {}
+    }
     private fun aesKey(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (ks.getEntry("verde_token", null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
@@ -223,7 +237,7 @@ suspend fun httpBitmap(url: String, cookie: String): Bitmap? = withContext(Dispa
     finally { try { c.disconnect() } catch (e: Throwable) {} }
 }
 
-// v1.8.2 server compute + logical partition + robust MJPEG: bounded reusable buffer, strict header/JPEG/dimension validation,
+// v1.8.3 server compute + logical partition + robust MJPEG: bounded reusable buffer, strict header/JPEG/dimension validation,
 // sampled RGB_565 decode, UI delivery throttled, every failure -> reconnect/snapshot, never crash.
 suspend fun mjpegStream(base: String, cookie: String, onFrame: (Bitmap, Double, Long) -> Unit) = withContext(Dispatchers.IO) {
     val c = URL("$base/camera/stream").openConnection() as HttpURLConnection
@@ -296,18 +310,45 @@ class MainActivity : ComponentActivity() {
     private var camForce = mutableStateOf(false)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        pairToken.value = intent?.data?.getQueryParameter("token") ?: if (intent?.data?.host == "connect") "" else null
-        camForce.value = intent?.getBooleanExtra("cam_mode", false) == true
-        val camera = CamDetect.isCameraDevice(this, camForce.value)
-        val perms = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT >= 33) perms += android.Manifest.permission.POST_NOTIFICATIONS
-        if (camera) perms += android.Manifest.permission.CAMERA
-        if (perms.isNotEmpty()) requestPermissions(perms.toTypedArray(), 7)
-        if (!camera) AlertService.start(this)  // guard runs on Samsung viewer, not on verde camera
-        setContent { if (CamDetect.isCameraDevice(this@MainActivity, camForce.value)) CameraScreen() else Portal(pairToken) }
+        // v1.8.3 crash guard: record crash, arm snapshot-only safe mode on repeats,
+        // then delegate to the system handler (never swallow into a zombie process).
+        try {
+            val prev = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { t, e ->
+                try { Store(applicationContext).noteCrash() } catch (x: Throwable) {}
+                if (prev != null) prev.uncaughtException(t, e) else android.os.Process.killProcess(android.os.Process.myPid())
+            }
+        } catch (e: Throwable) {}
+        try {
+            if (intent?.data?.getQueryParameter("clear") == "1") {
+                try { Store(this).clearAll() } catch (e: Throwable) {}
+            }
+            pairToken.value = intent?.data?.getQueryParameter("token") ?: if (intent?.data?.host == "connect") "" else null
+            camForce.value = intent?.getBooleanExtra("cam_mode", false) == true
+            val camera = try { CamDetect.isCameraDevice(this, camForce.value) } catch (e: Throwable) { false }
+            val perms = mutableListOf<String>()
+            if (Build.VERSION.SDK_INT >= 33) perms += android.Manifest.permission.POST_NOTIFICATIONS
+            if (camera) perms += android.Manifest.permission.CAMERA
+            if (perms.isNotEmpty()) try { requestPermissions(perms.toTypedArray(), 7) } catch (e: Throwable) {}
+            if (!camera) try { AlertService.start(this) } catch (e: Throwable) {}  // guard on Samsung viewer only
+            setContent {
+                val cam = try { CamDetect.isCameraDevice(this@MainActivity, camForce.value) } catch (e: Throwable) { false }
+                if (cam) CameraScreen() else Portal(pairToken)
+            }
+        } catch (e: Throwable) {
+            // Last-resort safe screen: app must open, never "keeps stopping" loop.
+            try { Store(this).safeMode = true } catch (x: Throwable) {}
+            val tv = android.widget.TextView(this)
+            tv.text = "VERDE PORTAL SAFE MODE\nStartup error contained: " + errText(e) +
+                "\nRun: bash ~/downloads/push-all.sh  (force-install + clear + token re-inject)"
+            tv.setTextColor(android.graphics.Color.WHITE); tv.setBackgroundColor(android.graphics.Color.BLACK)
+            tv.textSize = 16f; tv.setPadding(48, 48, 48, 48)
+            setContentView(tv)
+        }
     }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent); setIntent(intent)
+        if (intent.data?.getQueryParameter("clear") == "1") try { Store(this).clearAll() } catch (e: Throwable) {}
         pairToken.value = intent.data?.getQueryParameter("token") ?: if (intent.data?.host == "connect") "" else null
         if (intent.getBooleanExtra("cam_mode", false)) camForce.value = true
     }
@@ -328,6 +369,7 @@ fun Portal(pairToken: MutableState<String?>) {
     var confirmLock by remember { mutableStateOf(false) }
     var pairing by remember { mutableStateOf(false) }
     var tapCount by remember { mutableIntStateOf(0) }
+    var safeMode by remember { mutableStateOf(try { store.safeMode } catch (e: Throwable) { false }) }
     var elapsedSec by remember { mutableIntStateOf(0) }
     var connectJob by remember { mutableStateOf<Job?>(null) }
     val appVersion = remember { try { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "?" } catch (e: Exception) { "?" } }
@@ -572,8 +614,19 @@ fun Portal(pairToken: MutableState<String?>) {
             delay(1000)
         }
     }
-    LaunchedEffect(ui.base, cookie, ui.camMode) {
+    LaunchedEffect(ui.base, cookie, ui.camMode, safeMode) {
         val base = ui.base; val ck = cookie ?: return@LaunchedEffect; if (base.isEmpty()) return@LaunchedEffect
+        if (safeMode) {
+            // SAFE MODE: snapshot only, no MJPEG stream (stream crash loop breaker).
+            ui = ui.copy(detail = "SAFE MODE: snapshot-only camera (stream disabled after crashes). Tap Retry stream to re-enable.")
+            while (isActive) {
+                try {
+                    val b = httpBitmap("$base/camera/snapshot?t=${System.currentTimeMillis()}", ck)
+                    if (b != null) ui = ui.copy(bitmap = b, camRoute = Endpoints.label(base) + " SAFE snapshot")
+                } catch (e: CancellationException) { throw e } catch (e: Throwable) { /* next snapshot */ }
+                delay(1500)
+            }
+        }
         var fails = 0
         while (isActive) {
             try {
@@ -586,14 +639,10 @@ fun Portal(pairToken: MutableState<String?>) {
                 fails++
                 ui = ui.copy(detail = "Camera stream reconnect #$fails: ${errText(e)}")
                 if (fails >= 2) {
-                    // Safe snapshot fallback: bounded, sampled decode; keeps picture alive
-                    // while stream is broken, then retries stream. Never a tight loop.
-                    repeat(6) {
-                        if (!isActive) return@LaunchedEffect
-                        val b = httpBitmap("$base/camera/snapshot?t=${System.currentTimeMillis()}", ck)
-                        if (b != null) ui = ui.copy(bitmap = b, camRoute = Endpoints.label(base) + " snapshot fallback")
-                        delay(1500)
-                    }
+                    // Stream keeps dying: persist safe mode, snapshot-only from now on.
+                    try { store.safeMode = true } catch (x: Throwable) {}
+                    safeMode = true
+                    break
                 }
                 delay(minOf(750L * fails, 5000L))
               }
@@ -710,6 +759,12 @@ fun Portal(pairToken: MutableState<String?>) {
                 Text("endpoint ${ui.endpointTried.ifEmpty { ui.base.ifEmpty { "none yet" } }}", color = Dim, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                 Text("health HTTP ${ui.healthCode} · login HTTP ${ui.loginCode} · token ${ui.tokenState}", color = Dim, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                 Text("device ${store.deviceId} · server fp ${ui.fingerprint.ifEmpty { "unknown" }}", color = Dim, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                Text("camera ${if (safeMode) "SAFE MODE snapshot-only" else "MJPEG stream"} · crashes ${try { store.crashCount } catch (e: Throwable) { -1 }}", color = if (safeMode) Amber else Dim, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                if (safeMode) OutlinedButton(onClick = {
+                    try { store.safeMode = false } catch (e: Throwable) {}
+                    safeMode = false
+                    ui = ui.copy(detail = "Safe mode off — MJPEG stream retrying.")
+                }, modifier = Modifier.fillMaxWidth()) { Text("Retry MJPEG stream (exit safe mode)") }
             }
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {

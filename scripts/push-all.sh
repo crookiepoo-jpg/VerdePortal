@@ -39,8 +39,8 @@ bash -n "$D/verde-complete.sh" "$HOME/ship-verde.sh" "$HOME/ship-tv.sh" "$D/tv-u
 step "1/5 Verde Portal v$VVER — 4-part ship (unpack/commit/push/build)"
 bash "$HOME/ship-verde.sh" || die "Verde ship/build failed (errors copied to clipboard by ship.sh)"
 
-step "2/5 Verde complete — install, push node to verde, verify LIVE (no token rotation)"
-bash "$D/verde-complete.sh" --no-rotate || die "verde-complete failed — screenshot its last lines for Bodhi"
+step "2/5 Verde complete — FORCE install APK first, clear crash-loop data, push node, verify LIVE (no token rotation)"
+bash "$D/verde-complete.sh" --no-rotate --force-install --clear-app-data || die "verde-complete failed — screenshot its last lines for Bodhi"
 
 step "2b/5 Verde logical server partition (standard phone quiet, rollback recorded)"
 if [ -f "$D/verde-partition.sh" ]; then bash "$D/verde-partition.sh" || die "verde-partition failed — screenshot its last lines for Bodhi"
