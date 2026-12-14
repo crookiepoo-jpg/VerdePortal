@@ -214,8 +214,8 @@ NEED_SHIP=0
 REPOVER=$(cat "$REPO/version.txt" 2>/dev/null | tr -d ' \r\n')
 if [ -n "$INSTALLED" ] && version_ge "$INSTALLED" "$ZIPVER"; then
   ok "app already v$INSTALLED (>= v$ZIPVER), skipping ship"
-elif [ -n "$APK" ] && [ "$REPOVER" = "$ZIPVER" ]; then
-  ok "v$ZIPVER build already passed, APK present - skipping rebuild, install step next"
+elif [ -n "$APK" ] && [ "$REPOVER" = "$ZIPVER" ] && [ "$APK" -nt "$ZIP" ]; then
+  ok "v$ZIPVER build already passed, APK newer than zip - skipping rebuild, install step next"
 elif [ "$DO_SHIP" = 0 ]; then
   warn "--no-ship given; installed='${INSTALLED:-unknown}' target v$ZIPVER"
 else

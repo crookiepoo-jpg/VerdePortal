@@ -23,7 +23,7 @@ object Motion {
         val n = minOf(a.size, b.size); if (n == 0) return 0.0
         var changed = 0; var i = 0
         while (i < n) { if (kotlin.math.abs((a[i].toInt() and 0xFF) - (b[i].toInt() and 0xFF)) > 25) changed++; i += 4 }
-        return changed.toDouble() / (n / 4)
+        val sampled = (n + 3) / 4; return if (sampled == 0) 0.0 else changed.toDouble() / sampled
     }
 }
 
@@ -60,7 +60,10 @@ class CamService : Service() {
             .setContentTitle("Verde Portal CAMERA LIVE — Samsung only")
             .setContentText("Camera server :8789 · household camera in use")
             .setContentIntent(open).setOngoing(true).build()
-        startForeground(7, n)
+        try {
+            if (Build.VERSION.SDK_INT >= 34) startForeground(7, n, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+            else startForeground(7, n)
+        } catch (e: Exception) { FrameStore.log("ERROR", "FGS camera start: ${e.message}") }
         wake = (getSystemService(POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "verdecam:server").apply { acquire(12 * 3600 * 1000L) }
         alive = true; FrameStore.running = true
@@ -73,7 +76,7 @@ class CamService : Service() {
     override fun onDestroy() {
         alive = false; FrameStore.running = false
         try { server?.close() } catch (e: Exception) {}
-        try { wake?.release() } catch (e: Exception) {}
+        try { if (wake?.isHeld == true) wake?.release() } catch (e: Exception) {}
         FrameStore.log("STOP", "server")
         super.onDestroy()
     }
@@ -107,7 +110,7 @@ class CamService : Service() {
             }
         }
         while (alive) try {
-            server = ServerSocket(8789)
+            server = ServerSocket().apply { reuseAddress = true; bind(java.net.InetSocketAddress(8789)) }
             while (alive) {
                 val s = try { server!!.accept() } catch (e: Exception) { break }
                 thread { handle(s) }
@@ -160,7 +163,7 @@ class CamService : Service() {
     }
 
     private fun statusJson(): String = JSONObject()
-        .put("app", "VerdePortalCamera").put("version", "1.4.0").put("running", FrameStore.running)
+        .put("app", "VerdePortalCamera").put("version", "1.4.6").put("running", FrameStore.running)
         .put("frame_age_ms", if (FrameStore.ts == 0L) -1 else System.currentTimeMillis() - FrameStore.ts)
         .put("motion", FrameStore.motion).put("motion_events", FrameStore.motionEvents)
         .put("last_motion", FrameStore.lastMotion).put("clients", FrameStore.clients)

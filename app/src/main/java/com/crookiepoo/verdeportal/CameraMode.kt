@@ -19,7 +19,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -51,11 +50,23 @@ object CamDetect {
 
 private fun imageToJpeg(img: ImageProxy, quality: Int): Pair<ByteArray, ByteArray>? {
     return try {
-        val y = img.planes[0]; val u = img.planes[1]; val v = img.planes[2]
-        val ySize = y.buffer.remaining(); val uSize = u.buffer.remaining(); val vSize = v.buffer.remaining()
-        val nv21 = ByteArray(ySize + uSize + vSize)
-        y.buffer.get(nv21, 0, ySize); v.buffer.get(nv21, ySize, vSize); u.buffer.get(nv21, ySize + vSize, uSize)
-        val luma = nv21.copyOfRange(0, ySize)
+        // YUV_420_888 -> NV21 respecting row/pixel strides (padded planes corrupt otherwise)
+        val w = img.width; val h = img.height
+        val nv21 = ByteArray(w * h * 3 / 2)
+        val y = img.planes[0]
+        for (row in 0 until h) {
+            y.buffer.position(row * y.rowStride)
+            y.buffer.get(nv21, row * w, w)
+        }
+        val luma = nv21.copyOfRange(0, w * h)
+        var pos = w * h
+        val v = img.planes[2]; val u = img.planes[1]
+        for (row in 0 until h / 2) {
+            for (col in 0 until w / 2) {
+                nv21[pos++] = v.buffer.get(row * v.rowStride + col * v.pixelStride)
+                nv21[pos++] = u.buffer.get(row * u.rowStride + col * u.pixelStride)
+            }
+        }
         val yuv = YuvImage(nv21, ImageFormat.NV21, img.width, img.height, null)
         val out = ByteArrayOutputStream()
         yuv.compressToJpeg(Rect(0, 0, img.width, img.height), quality, out)
@@ -66,7 +77,7 @@ private fun imageToJpeg(img: ImageProxy, quality: Int): Pair<ByteArray, ByteArra
 @Composable
 fun CameraScreen() {
     val ctx = LocalContext.current
-    val owner = LocalLifecycleOwner.current
+    val owner = ctx as androidx.activity.ComponentActivity
     val prefs = remember { ctx.getSharedPreferences("verde", Context.MODE_PRIVATE) }
     var running by remember { mutableStateOf(FrameStore.running) }
     var facing by remember { mutableIntStateOf(prefs.getInt("cam_facing", CameraSelector.LENS_FACING_BACK)) }
@@ -78,11 +89,17 @@ fun CameraScreen() {
     var bindTick by remember { mutableIntStateOf(0) }
     val previewView = remember { PreviewView(ctx) }
     val executor = remember { Executors.newSingleThreadExecutor() }
+    DisposableEffect(Unit) { onDispose { executor.shutdown() } }
     var prevLuma by remember { mutableStateOf<ByteArray?>(null) }
     var lastFrameAt by remember { mutableLongStateOf(0L) }
     var lastMotionAlert by remember { mutableLongStateOf(0L) }
 
     fun startAll() {
+        if (ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            status = "CAMERA permission needed — allow it, then tap START"
+            (ctx as? android.app.Activity)?.requestPermissions(arrayOf(android.Manifest.permission.CAMERA), 9)
+            return
+        }
         prefs.edit().putBoolean("cam_mode", true).putBoolean("cam_autostart", true).apply()
         ContextCompat.startForegroundService(ctx, Intent(ctx, CamService::class.java))
         running = true; bindTick++
@@ -110,6 +127,7 @@ fun CameraScreen() {
                     .setTargetResolution(android.util.Size(640, 480))
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
                 analysis.setAnalyzer(executor) { img ->
+                  try {
                     val now = System.currentTimeMillis()
                     if (now - lastFrameAt >= 1000L / fps.coerceIn(1, 15)) {
                         lastFrameAt = now
@@ -127,7 +145,8 @@ fun CameraScreen() {
                             FrameStore.jpeg = jpeg; FrameStore.ts = now
                         }
                     }
-                    img.close()
+                  } catch (e: Exception) { FrameStore.log("ERROR", "frame ${e.message}") }
+                  finally { img.close() }
                 }
                 provider.unbindAll()
                 provider.bindToLifecycle(owner, CameraSelector.Builder().requireLensFacing(facing).build(), preview, analysis)
@@ -184,7 +203,7 @@ fun CameraScreen() {
                     FilterChip(selected = quality == q, onClick = { quality = q; prefs.edit().putInt("cam_quality", q).apply(); if (running) bindTick++ }, label = { Text("Q$q") })
                 }
                 listOf(2, 5, 10).forEach { f ->
-                    FilterChip(selected = fps == f, onClick = { fps = f; prefs.edit().putInt("cam_fps", f).apply() }, label = { Text("${f}fps") })
+                    FilterChip(selected = fps == f, onClick = { fps = f; prefs.edit().putInt("cam_fps", f).apply(); if (running) bindTick++ }, label = { Text("${f}fps") })
                 }
             }
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Panel).border(1.dp, Line, RoundedCornerShape(16.dp)).padding(16.dp)) {

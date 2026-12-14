@@ -10,7 +10,7 @@ BASE = os.path.join(HOME, "oldphone-node")
 EVENTS = os.path.join(BASE, "events.log")
 SNAP = os.path.join(BASE, "snapshot.jpg")
 PORT = int(os.environ.get("NODE_PORT", "8788"))
-SERVER_VERSION = "1.4.0"  # master script verifies this after restart; old server = fail loud
+SERVER_VERSION = "1.4.6"  # master script verifies this after restart; old server = fail loud
 TOKEN = os.environ.get("NODE_TOKEN", "")
 ALERT_URL = os.environ.get("ALERT_URL", "http://192.168.4.28:8787/tv-event")  # main Samsung receiver
 MOCK = os.environ.get("NODE_MOCK", "") == "1"
@@ -546,6 +546,9 @@ button{background:#12382a;font-weight:700}.err{color:#ff6b6b}</style></head><bod
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
+    def content_length(self, cap=16384):
+        try: return max(0, min(int(self.headers.get("Content-Length", 0) or 0), cap))
+        except Exception: return 0
     def send_body(self, code, body, ctype="application/json"):
         if isinstance(body, str): body = body.encode()
         self.send_response(code)
@@ -594,7 +597,7 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         if u.path in ("/pair/request","/pair/approve","/pair/deny","/pair/approve-adb"):
             global pending_pair
-            ip=self.client_ip(); length=int(self.headers.get("Content-Length",0) or 0)
+            ip=self.client_ip(); length=self.content_length()
             raw=self.rfile.read(min(length,16384)).decode("utf-8","ignore")
             try: data=json.loads(raw or "{}")
             except Exception: data={k:v[0] for k,v in parse_qs(raw).items()}
@@ -660,7 +663,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_body(code,json.dumps(res))
 
         if u.path.startswith("/security/"):
-            length=int(self.headers.get("Content-Length",0) or 0)
+            length=self.content_length()
             try: data=json.loads(self.rfile.read(min(length,16384)).decode() or "{}")
             except Exception: data={}
             if not self.authed({}) or not self.guard_unknown({}):
@@ -668,6 +671,7 @@ class Handler(BaseHTTPRequestHandler):
             if u.path=="/security/ack":
                 evs=sec_events(500); target=str(data.get("id","all"))
                 with sec_lock:
+                    os.makedirs(BASE,exist_ok=True)
                     with open(SEC_EVENTS,"w") as f:
                         for e in evs:
                             if target=="all" or e.get("id")==target: e["acked"]=True
@@ -706,7 +710,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_body(200,json.dumps({"ok":True,"lockdown":on,"guidance":"Rotate NODE_TOKEN in ~/.node.env + ~/.oldphone-node.env, re-pair, run scripts/lockdown.sh from Samsung to disable verde/TV ADB tcpip"}))
             return self.send_body(404,json.dumps({"error":"not found"}))
         if u.path in ("/handshake","/handshake/revoke"):
-            length=int(self.headers.get("Content-Length",0) or 0)
+            length=self.content_length()
             try: data=json.loads(self.rfile.read(min(length,16384)).decode() or "{}")
             except Exception: return self.send_body(400,json.dumps({"error":"bad json"}))
             if u.path=="/handshake/revoke":
@@ -761,7 +765,7 @@ class Handler(BaseHTTPRequestHandler):
         if len(fails) >= 5:
             log_event("login_rate_limited", ip)
             return self.send_body(429, LOGIN.replace("__ERR__", "Too many attempts. Wait 5 minutes."), "text/html; charset=utf-8")
-        length = int(self.headers.get("Content-Length", 0) or 0)
+        length = self.content_length(4096)
         body = self.rfile.read(min(length, 4096)).decode("utf-8", "ignore")
         given = parse_qs(body).get("token", [""])[0]
         if load_security()["lockdown"]:
@@ -908,10 +912,10 @@ class Handler(BaseHTTPRequestHandler):
                         self.wfile.write(chunk); self.wfile.flush()
                     upstream.close(); return
                 except Exception as e:
-                    return self.send_body(502,json.dumps({"error":"VerdeCam stream down: "+str(e),"code":"camera_down"}))
+                    try: return self.send_body(502,json.dumps({"error":"VerdeCam stream down: "+str(e),"code":"camera_down"}))
+                    except Exception: return  # headers already sent; just close
             if path == "/wifi":
-                nets = wifi_scan()
-                with lock: state["wifi"] = nets
+                with lock: nets = list(state["wifi"])  # cached by scan_loop; never stall on 30s scan
                 return self.send_body(200, json.dumps({"count": len(nets), "networks": nets}))
             if path == "/signals":
                 with lock: seen = dict(state["wifi_seen"]); nets = list(state["wifi"])

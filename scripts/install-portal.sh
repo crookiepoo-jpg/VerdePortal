@@ -51,7 +51,7 @@ case "$TST" in *'"security"'*200) echo "tailnet /status 200 OK";; *) echo "FAILE
 echo "Handshake: $(curl -s -m 4 http://$TAIL:$PORT/handshake/challenge | head -c 120)"
 # v1.4: NO verde browser approve screen. Master script is the complete path:
 echo "Run: bash ~/downloads/verde-complete.sh --no-rotate  (fresh LIVE handshake + VerdeCam install/verify)"
-echo "Open Verde Portal on Samsung -> it auto-requests pairing -> tap the one huge APPROVE button on verde -> auto-login. No token/QR/clipboard."
+echo "Open Verde Portal on Samsung -> auto-login, or self-heal re-pair auto-approved by verde-complete.sh. No verde screen, no token typing."
 echo "Approve page from Samsung LAN (expect 200): $(curl -s -m 4 -o /dev/null -w '%{http_code}' http://$LAN:$PORT/approve)"
 echo "Unauth security check (expect 401): $(curl -s -m 4 -o /dev/null -w '%{http_code}' http://$TAIL:$PORT/security/events)"
 echo "Pending-pair endpoint from Samsung (token auth): $(curl -s -m 4 -H "X-Node-Token: $NODE_TOKEN" http://$LAN:$PORT/pair/pending)"

@@ -1,4 +1,13 @@
 # Changelog
+## v1.4.6 — Robust audit fix-all (compile/test/runtime)
+- Unit-test crash: canonB64/token/sign now java.util.Base64 (android.util.Base64 stubs throw on JVM tests).
+- Server version synced 1.4.6 (was 1.4.0 vs version.txt 1.4.5: master version verify would fail).
+- Camera mode actually wired: MainActivity auto-detects verde -> CameraScreen; manifest CAMERA/FGS-camera/WAKE_LOCK + CamService/CamBootReceiver declared; FGS camera type; permission guard.
+- YUV stride-correct NV21 conversion; analyzer always closes frames; executor shutdown; fps rebind.
+- VerdeCam: reopen stacking guard, supported JPEG size selection, socket/executor cleanup, JSON-escaped status, correct HTTP reasons.
+- Motion diffScore tiny-array denominator; connect() race guard; AlertService FGS-from-boot guard.
+- Node: safe Content-Length, cached /wifi (no 30s stall), stream double-response guard, security-ack makedirs.
+- Master: stale APK no longer skips ship; ship verifies BOTH portal+VerdeCam APKs in artifact.
 ## v1.4.0 — VerdeCam camera app + LIVE auto-login self-heal (camera NOT deleted)
 - NEW VerdeCam app (verdecam module, com.crookiepoo.verdecam) installed on verde by master script via ADB: Camera2 JPEG capture, foreground camera service START_STICKY, boot receiver, stale-frame/error/disconnect reopen, HTTP restart loop. Binds 127.0.0.1:8081 ONLY; node proxies /camera/health|snapshot|stream after Samsung session+allowlist auth. Camera never directly LAN/tailnet reachable.
 - Node watchdog checks VerdeCam every 20s, relaunches it if down/stale (rate-limited, logged). Portal shows VERDECAM LIVE snapshot via proxy; MJPEG at /camera/stream; termux snapshot is fallback only.

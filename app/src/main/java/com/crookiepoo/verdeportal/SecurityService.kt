@@ -11,7 +11,6 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
-import android.util.Base64
 import kotlinx.coroutines.*
 import org.json.JSONObject
 
@@ -34,8 +33,10 @@ class AlertService : Service() {
             .setContentTitle("Verde Guard active")
             .setContentText("Samsung-only · watching ADB / portal / TV intrusion attempts")
             .setContentIntent(open).setOngoing(true).build()
-        if (Build.VERSION.SDK_INT >= 34) startForeground(41, fg, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        else startForeground(41, fg)
+        try {
+            if (Build.VERSION.SDK_INT >= 34) startForeground(41, fg, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            else startForeground(41, fg)
+        } catch (e: Exception) { /* FGS-from-boot restrictions: poll loop still runs while process lives */ }
         if (job?.isActive != true) job = scope.launch { pollLoop(nm, open) }
         return START_STICKY
     }

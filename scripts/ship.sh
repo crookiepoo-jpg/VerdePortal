@@ -81,7 +81,11 @@ for n in $(seq 1 $MAX); do
     notify "Build passed"; tag_release; cleanup
     rm -rf ~/downloads/verde-apk; gh run download "$ID" -n verde-portal-release -D ~/downloads/verde-apk 2>/dev/null
     APK=$(find ~/downloads/verde-apk -name 'app-release.apk' | head -1); [ -n "$APK" ] || APK=$(find ~/downloads/verde-apk -name '*.apk' ! -name 'verdecam*' | head -1)
-    if [ -n "$APK" ]; then echo "APK: $APK"; command -v termux-open >/dev/null && termux-open "$APK"; echo "Install it, then: bash ~/downloads/verde-portal/scripts/install-portal.sh"; fi
+    CAMAPK=$(find ~/downloads/verde-apk -name 'verdecam-release.apk' | head -1)
+    if [ -z "$APK" ] || [ -z "$CAMAPK" ]; then echo "BUILD PASSED but artifact incomplete: portal='${APK:-missing}' verdecam='${CAMAPK:-missing}'"; exit 1; fi
+    echo "APK: $APK"; echo "VerdeCam APK: $CAMAPK"
+    command -v termux-open >/dev/null && termux-open "$APK"
+    echo "Install it, then: bash ~/downloads/verde-complete.sh --no-rotate"
     exit 0
   fi
   printf '\033[1;31mBUILD FAILED\033[0m, reading the log...\n'; notify "Build failed"

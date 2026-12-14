@@ -64,6 +64,9 @@ class CamService : Service() {
     private var camera: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     @Volatile private var running = false
+    @Volatile private var opening = false
+    @Volatile private var reopenPending = false
+    @Volatile private var serverSock: ServerSocket? = null
     private val handlerThread = HandlerThread("verdecam").apply { start() }
     private val handler = Handler(handlerThread.looper)
 
@@ -88,6 +91,11 @@ class CamService : Service() {
     }
 
     private fun openCamera() {
+        if (opening) return  // watchdog + error callbacks must not stack camera opens
+        opening = true
+        try { openCameraInner() } finally { opening = false }
+    }
+    private fun openCameraInner() {
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             CamState.status = "camera permission missing (master script grants via ADB)"; return
         }
@@ -96,8 +104,17 @@ class CamService : Service() {
             val id = mgr.cameraIdList.firstOrNull {
                 mgr.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
             } ?: mgr.cameraIdList.firstOrNull() ?: run { CamState.status = "no camera found"; return }
+            try { session?.close() } catch (e: Exception) {}
+            try { camera?.close() } catch (e: Exception) {}
+            session = null; camera = null
             reader?.close()
-            val r = ImageReader.newInstance(1280, 720, ImageFormat.JPEG, 3); reader = r
+            // Pick a supported JPEG size (1280x720 unsupported on some phones = configure-fail loop)
+            val sizes = mgr.getCameraCharacteristics(id)
+                .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                ?.getOutputSizes(ImageFormat.JPEG)?.toList() ?: emptyList()
+            val size = sizes.filter { it.width <= 1280 && it.height <= 720 }
+                .maxByOrNull { it.width * it.height } ?: sizes.minByOrNull { it.width * it.height }
+            val r = ImageReader.newInstance(size?.width ?: 640, size?.height ?: 480, ImageFormat.JPEG, 3); reader = r
             r.setOnImageAvailableListener({ rd ->
                 try {
                     val img = rd.acquireLatestImage() ?: return@setOnImageAvailableListener
@@ -137,7 +154,11 @@ class CamService : Service() {
         try { camera?.close() } catch (e: Exception) {}
         session = null; camera = null; scheduleReopen()
     }
-    private fun scheduleReopen() { handler.postDelayed({ if (running) openCamera() }, 3000) }
+    private fun scheduleReopen() {
+        if (reopenPending) return
+        reopenPending = true
+        handler.postDelayed({ reopenPending = false; if (running) openCamera() }, 3000)
+    }
 
     private fun watchdogLoop() {
         while (running) {
@@ -150,7 +171,7 @@ class CamService : Service() {
     private fun httpLoop() {
         while (running) {
             try {
-                ServerSocket(8081, 8, InetAddress.getByName("127.0.0.1")).use { server ->
+                ServerSocket(8081, 8, InetAddress.getByName("127.0.0.1")).also { serverSock = it }.use { server ->
                     Log.i("VerdeCam", "listening 127.0.0.1:8081")
                     while (running) {
                         val sock = server.accept()
@@ -173,12 +194,13 @@ class CamService : Service() {
             when {
                 path.startsWith("/health") -> {
                     val age = CamState.frameAgeS()
-                    val body = """{"ok":${age in 0..20},"frame_age_s":$age,"status":"${CamState.status}","restarts":${CamState.restarts}}"""
+                    val body = org.json.JSONObject().put("ok", age in 0..20).put("frame_age_s", age)
+                        .put("status", CamState.status).put("restarts", CamState.restarts).toString()
                     respond(out, 200, "application/json", body.toByteArray())
                 }
                 path.startsWith("/snapshot") -> {
                     val jpg = CamState.jpeg.get()
-                    if (jpg == null) respond(out, 503, "application/json", """{"error":"no frame yet","status":"${CamState.status}"}""".toByteArray())
+                    if (jpg == null) respond(out, 503, "application/json", org.json.JSONObject().put("error", "no frame yet").put("status", CamState.status).toString().toByteArray())
                     else respond(out, 200, "image/jpeg", jpg)
                 }
                 path.startsWith("/stream") -> {
@@ -201,14 +223,16 @@ class CamService : Service() {
     }
 
     private fun respond(out: OutputStream, code: Int, ctype: String, body: ByteArray) {
-        out.write("HTTP/1.0 $code OK\r\nContent-Type: $ctype\r\nContent-Length: ${body.size}\r\nCache-Control: no-store\r\n\r\n".toByteArray())
+        val reason = when (code) { 200 -> "OK"; 404 -> "Not Found"; 503 -> "Unavailable"; else -> "Error" }
+        out.write("HTTP/1.0 $code $reason\r\nContent-Type: $ctype\r\nContent-Length: ${body.size}\r\nCache-Control: no-store\r\n\r\n".toByteArray())
         out.write(body); out.flush()
     }
 
     override fun onDestroy() {
         running = false
+        try { serverSock?.close() } catch (e: Exception) {}
         try { session?.close(); camera?.close(); reader?.close() } catch (e: Exception) {}
-        handlerThread.quitSafely(); super.onDestroy()
+        bg.shutdownNow(); handlerThread.quitSafely(); super.onDestroy()
     }
 
     companion object {

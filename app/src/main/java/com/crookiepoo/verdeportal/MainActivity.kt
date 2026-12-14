@@ -11,7 +11,6 @@ import android.os.Build
 import android.os.Bundle
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
-import android.util.Base64
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Image
@@ -57,7 +56,7 @@ object Endpoints {
 /** Canonical unsigned big-endian Base64: strip BigInteger sign byte so encoding never varies. */
 fun canonB64(v: java.math.BigInteger): String {
     var b = v.toByteArray(); while (b.size > 1 && b[0].toInt() == 0) b = b.copyOfRange(1, b.size)
-    return Base64.encodeToString(b, Base64.NO_WRAP)
+    return java.util.Base64.getEncoder().encodeToString(b)
 }
 fun errText(e: Exception): String = (e.javaClass.simpleName + ": " + (e.message ?: "no detail")).take(180)
 class HandshakeDenied(val code: String, msg: String) : Exception(msg)
@@ -82,12 +81,12 @@ class Store(ctx: Context) {
     fun saveToken(token: String) {
         val key = aesKey(); val c = Cipher.getInstance("AES/GCM/NoPadding"); c.init(Cipher.ENCRYPT_MODE, key)
         val ct = c.doFinal(token.toByteArray())
-        p.edit().putString("tok_iv", Base64.encodeToString(c.iv, Base64.NO_WRAP))
-            .putString("tok_ct", Base64.encodeToString(ct, Base64.NO_WRAP)).apply()
+        p.edit().putString("tok_iv", java.util.Base64.getEncoder().encodeToString(c.iv))
+            .putString("tok_ct", java.util.Base64.getEncoder().encodeToString(ct)).apply()
     }
     fun token(): String? = try {
-        val iv = Base64.decode(p.getString("tok_iv", null) ?: return null, Base64.NO_WRAP)
-        val ct = Base64.decode(p.getString("tok_ct", null) ?: return null, Base64.NO_WRAP)
+        val iv = java.util.Base64.getDecoder().decode(p.getString("tok_iv", null) ?: return null)
+        val ct = java.util.Base64.getDecoder().decode(p.getString("tok_ct", null) ?: return null)
         val c = Cipher.getInstance("AES/GCM/NoPadding"); c.init(Cipher.DECRYPT_MODE, aesKey(), GCMParameterSpec(128, iv))
         String(c.doFinal(ct))
     } catch (e: Exception) { null }
@@ -114,7 +113,7 @@ class Store(ctx: Context) {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         val priv = (ks.getEntry("verde_device", null) as KeyStore.PrivateKeyEntry).privateKey
         val sig = Signature.getInstance("SHA256withRSA"); sig.initSign(priv); sig.update(msg.toByteArray())
-        return Base64.encodeToString(sig.sign(), Base64.NO_WRAP)
+        return java.util.Base64.getEncoder().encodeToString(sig.sign())
     }
 }
 
@@ -148,16 +147,23 @@ data class Ui(
 
 class MainActivity : ComponentActivity() {
     private var pairToken = mutableStateOf<String?>(null)
+    private var camForce = mutableStateOf(false)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         pairToken.value = intent?.data?.getQueryParameter("token") ?: if (intent?.data?.host == "connect") "" else null
-        if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7)
-        AlertService.start(this)
-        setContent { Portal(pairToken) }
+        camForce.value = intent?.getBooleanExtra("cam_mode", false) == true
+        val camera = CamDetect.isCameraDevice(this, camForce.value)
+        val perms = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= 33) perms += android.Manifest.permission.POST_NOTIFICATIONS
+        if (camera) perms += android.Manifest.permission.CAMERA
+        if (perms.isNotEmpty()) requestPermissions(perms.toTypedArray(), 7)
+        if (!camera) AlertService.start(this)  // guard runs on Samsung viewer, not on verde camera
+        setContent { if (CamDetect.isCameraDevice(this@MainActivity, camForce.value)) CameraScreen() else Portal(pairToken) }
     }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent); setIntent(intent)
         pairToken.value = intent.data?.getQueryParameter("token") ?: if (intent.data?.host == "connect") "" else null
+        if (intent.getBooleanExtra("cam_mode", false)) camForce.value = true
     }
 }
 
@@ -280,7 +286,7 @@ fun Portal(pairToken: MutableState<String?>) {
         try { pairWithApproveInner() } finally { pairing = false }
     }
 
-    suspend fun connect(tokenOverride: String? = null) {
+    suspend fun connectInner(tokenOverride: String? = null) {
         ui = ui.copy(phase = "CONNECTING", detail = "Auto-login: HOME LAN first, tailnet fallback… device ${store.deviceId.take(8)}", mismatch = false)
         val token = tokenOverride ?: store.token()
         var lastErr = "verde unreachable"; var denied: String? = null
@@ -305,6 +311,13 @@ fun Portal(pairToken: MutableState<String?>) {
         ui = ui.copy(paired = false, phase = "RE-PAIRING",
             detail = "Auto-login denied (${denied ?: "unreachable"}: $lastErr) — self-healing: requesting pairing, master script auto-approves.")
         pairWithApprove()
+    }
+
+    var connecting by remember { mutableStateOf(false) }
+    suspend fun connect(tokenOverride: String? = null) {
+        if (connecting) return  // tick + deep-link effects must not race two handshakes/pairings
+        connecting = true
+        try { connectInner(tokenOverride) } finally { connecting = false }
     }
 
     LaunchedEffect(tick) { connect() }
